@@ -42,6 +42,8 @@ pub fn build_device_description_xml(info: &DlnaDeviceInfo) -> String {
             "    <manufacturer>{manufacturer}</manufacturer>\n",
             "    <modelName>{model}</modelName>\n",
             "    <UDN>{udn}</UDN>\n",
+            "    <dlna:X_DLNADOC xmlns:dlna=\"urn:schemas-dlna-org:device-1-0\">DMR-1.50</dlna:X_DLNADOC>\n",
+            "    <dlna:X_DLNACAP xmlns:dlna=\"urn:schemas-dlna-org:device-1-0\">,</dlna:X_DLNACAP>\n",
             "    <serviceList>\n",
             "      <service>\n",
             "        <serviceType>{avt}</serviceType>\n",
