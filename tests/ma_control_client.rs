@@ -88,6 +88,7 @@ async fn ma_ws_client_auth_rpc_push_events_and_token_redaction() {
                 }
                 "music/search" => {
                     assert_eq!(req["args"]["search_query"], json!("Nocturne"));
+                    assert_eq!(req["args"]["library_only"], json!(false));
                     let resp = json!({
                         "message_id": msg_id,
                         "result": {
@@ -353,6 +354,80 @@ async fn ma_ws_client_prunes_timed_out_rpcs_without_leak() {
     let players = client.list_players().await.expect("6th rpc succeeds");
     assert!(players.is_empty());
     assert_eq!(client.pending_rpc_count(), 0);
+
+    cancel.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+}
+
+#[tokio::test]
+async fn ma_ws_client_outer_timeout_drop_cancels_pending_rpc() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.expect("accept");
+        let mut ws = accept_async(tcp).await.expect("ws accept");
+        ws.send(Message::Text(
+            json!({
+                "server_id": "test",
+                "server_version": "2.11.1",
+                "schema_version": 133,
+                "min_supported_schema_version": 28,
+                "name": "Mock",
+                "onboard_done": true
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        while let Some(Ok(msg)) = ws.next().await {
+            let Message::Text(txt) = msg else { continue };
+            let req: Value = serde_json::from_str(&txt).unwrap();
+            let id = req["message_id"].as_str().unwrap().to_owned();
+            if req["command"] == "auth" {
+                ws.send(Message::Text(
+                    json!({ "message_id": id, "result": { "authenticated": true } })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+            }
+            // Intentionally drop all other RPCs to simulate a silent socket.
+        }
+    });
+
+    let mut cfg = MaControlConfig::new(format!("ws://{addr}/ws"))
+        .with_bearer_token(MaBearerToken::new("tok"));
+    // Inner RPC timeout is much longer than the outer caller timeout below.
+    cfg.rpc_timeout = Duration::from_secs(30);
+
+    let cancel = CastCancelToken::new();
+    let client = MaControlClient::connect(cfg, cancel.clone())
+        .await
+        .expect("connect");
+
+    let outer = tokio::time::timeout(
+        Duration::from_millis(60),
+        client.search("Nocturne", &[MaMediaType::Track], 5),
+    )
+    .await;
+    assert!(outer.is_err(), "outer timeout must expire first");
+
+    let mut pruned = false;
+    for _ in 0..100 {
+        if client.pending_rpc_count() == 0 {
+            pruned = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        pruned,
+        "dropped send_rpc future MUST send CancelRpc and prune pending map (remaining={})",
+        client.pending_rpc_count()
+    );
 
     cancel.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(2), server).await;

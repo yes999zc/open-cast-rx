@@ -210,6 +210,7 @@ impl MaControlClient {
         let mut args = serde_json::Map::new();
         args.insert("search_query".to_owned(), Value::String(query.to_owned()));
         args.insert("limit".to_owned(), json!(limit.max(1)));
+        args.insert("library_only".to_owned(), json!(false));
         if !media_types.is_empty() {
             args.insert(
                 "media_types".to_owned(),
@@ -337,18 +338,35 @@ impl MaControlClient {
         };
 
         let ws_result = if self.cmd_tx.send(SupervisorMsg::Rpc(rpc)).await.is_ok() {
-            match timeout(self.config.rpc_timeout, reply_rx).await {
-                Ok(Ok(res)) => res,
-                Ok(Err(_)) => Err(CastError::Transport("ma ws rpc channel dropped".to_owned())),
-                Err(_) => {
-                    let _ = self
-                        .cmd_tx
-                        .try_send(SupervisorMsg::CancelRpc(message_id.clone()));
-                    Err(CastError::Timeout(format!(
-                        "ma ws rpc '{command}' timed out"
-                    )))
+            // RAII guard ensures outer caller timeouts/drops always cancel the in-flight RPC
+            // instead of leaving an orphaned entry in the supervisor's `pending` map.
+            struct PendingRpcGuard<'a> {
+                cmd_tx: &'a mpsc::Sender<SupervisorMsg>,
+                message_id: Option<String>,
+            }
+            impl Drop for PendingRpcGuard<'_> {
+                fn drop(&mut self) {
+                    if let Some(id) = self.message_id.take() {
+                        let _ = self.cmd_tx.try_send(SupervisorMsg::CancelRpc(id));
+                    }
                 }
             }
+            let mut cancel_guard = PendingRpcGuard {
+                cmd_tx: &self.cmd_tx,
+                message_id: Some(message_id.clone()),
+            };
+            let res = match timeout(self.config.rpc_timeout, reply_rx).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(_)) => Err(CastError::Transport("ma ws rpc channel dropped".to_owned())),
+                Err(_) => Err(CastError::Timeout(format!(
+                    "ma ws rpc '{command}' timed out"
+                ))),
+            };
+            // On inner timeout, drop guard sends CancelRpc; on completed reply, disarm first.
+            if !matches!(res, Err(CastError::Timeout(_))) {
+                cancel_guard.message_id = None;
+            }
+            res
         } else {
             Err(CastError::Transport(
                 "ma ws supervisor unavailable".to_owned(),
