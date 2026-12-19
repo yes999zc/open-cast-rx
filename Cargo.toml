@@ -1,0 +1,88 @@
+[package]
+name = "open-cast-rx"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+description = "Clean-room, pure-Rust multi-protocol cast audio receiver library (Sendspin-compatible receiver and Music Assistant control plane)"
+repository = ""
+readme = "README.md"
+keywords = ["audio", "streaming", "cast", "sendspin", "music-assistant"]
+categories = ["multimedia::audio", "network-programming"]
+
+[features]
+# Default feature set provides pure traits, clock/cancel primitives, and URL guard only:
+# zero heavy/network/TLS/C dependencies.
+default = []
+
+# Phase 1: Sendspin v1 protocol receiver (Noise KKpsk2, 2D Kalman time filter, player/metadata/artwork/controller roles)
+sendspin = [
+    "tokio/rt",
+    "tokio/net",
+    "tokio/time",
+    "tokio/macros",
+    "dep:tokio-tungstenite",
+    "dep:rustls",
+    "dep:futures-util",
+    "dep:snow",
+    "dep:sha2",
+    "dep:base64",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:getrandom",
+    "dep:tracing",
+    "dep:zeroize",
+]
+
+# Pure-Rust mDNS discovery & advertisement for Sendspin (_sendspin-server._tcp / _sendspin._tcp)
+sendspin-mdns = ["sendspin", "dep:mdns-sd"]
+
+# Phase 1: Lightweight Music Assistant WS/HTTP control plane client
+ma-control = [
+    "tokio/rt",
+    "tokio/net",
+    "tokio/time",
+    "tokio/macros",
+    "dep:tokio-tungstenite",
+    "dep:rustls",
+    "dep:futures-util",
+    "dep:reqwest",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:tracing",
+    "dep:zeroize",
+]
+
+# Optional pure-Rust compressed audio decoders (LAN 48k/44.1k PCM16 requires neither)
+codec-flac = ["dep:symphonia"]
+codec-opus = ["dep:opus-decoder"]
+
+# Reserved for Phase 2: Clean-room DLNA DMR receiver (SSDP + SOAP + GENA)
+# dlna = []
+
+# Reserved for Phase 3: Clean-room AirPlay 1 (RAOP) receiver (explicitly excluding AirPlay 2 / MFi)
+# airplay1 = []
+
+[dependencies]
+thiserror = "2"
+tokio = { version = "1", default-features = false, features = ["sync"] }
+url = "2"
+
+# Optional Phase 1 dependencies (pure Rust, rustls + ring + webpki-roots; zero native-tls/openssl-sys/C audio libs)
+zeroize = { version = "1", features = ["derive"], optional = true }
+base64 = { version = "0.22", optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"], optional = true }
+getrandom = { version = "0.4", optional = true }
+mdns-sd = { version = "0.23", default-features = false, features = ["async"], optional = true }
+opus-decoder = { version = "0.1", optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "json"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+sha2 = { version = "0.11", optional = true }
+snow = { version = "0.10", default-features = false, features = ["std", "default-resolver", "use-chacha20poly1305", "use-sha2", "use-curve25519", "use-getrandom"], optional = true }
+symphonia = { version = "0.6", default-features = false, features = ["flac"], optional = true }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"], optional = true }
+tracing = { version = "0.1", optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "time", "net", "sync"] }
