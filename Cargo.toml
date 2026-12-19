@@ -53,11 +53,33 @@ ma-control = [
 ]
 
 # Optional pure-Rust compressed audio decoders (LAN 48k/44.1k PCM16 requires neither)
-codec-flac = ["dep:symphonia"]
+codec-flac = ["dep:symphonia", "symphonia/flac"]
 codec-opus = ["dep:opus-decoder"]
 
-# Reserved for Phase 2: Clean-room DLNA DMR receiver (SSDP + SOAP + GENA)
-# dlna = []
+# Phase 2: Clean-room DLNA DMR receiver (SSDP + SOAP + GENA + pure-Rust audio decoding)
+dlna = [
+    "tokio/rt",
+    "tokio/net",
+    "tokio/time",
+    "tokio/io-util",
+    "tokio/macros",
+    "dep:reqwest",
+    "dep:rustls",
+    "dep:getrandom",
+    "dep:socket2",
+    "dep:symphonia",
+    "symphonia/mp3",
+    "symphonia/flac",
+    "symphonia/wav",
+    "symphonia/pcm",
+    "symphonia/ogg",
+    "symphonia/vorbis",
+    "symphonia/isomp4",
+    "symphonia/aac",
+    "symphonia/id3v1",
+    "symphonia/id3v2",
+    "dep:tracing",
+]
 
 # Reserved for Phase 3: Clean-room AirPlay 1 (RAOP) receiver (explicitly excluding AirPlay 2 / MFi)
 # airplay1 = []
@@ -67,7 +89,7 @@ thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["sync"] }
 url = "2"
 
-# Optional Phase 1 dependencies (pure Rust, rustls + ring + webpki-roots; zero native-tls/openssl-sys/C audio libs)
+# Optional protocol dependencies (pure Rust, rustls + ring + webpki-roots; zero native-tls/openssl-sys/C audio libs)
 zeroize = { version = "1", features = ["derive"], optional = true }
 base64 = { version = "0.22", optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"], optional = true }
@@ -80,7 +102,8 @@ serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 sha2 = { version = "0.11", optional = true }
 snow = { version = "0.10", default-features = false, features = ["std", "default-resolver", "use-chacha20poly1305", "use-sha2", "use-curve25519", "use-getrandom"], optional = true }
-symphonia = { version = "0.6", default-features = false, features = ["flac"], optional = true }
+socket2 = { version = "0.6", optional = true }
+symphonia = { version = "0.6", default-features = false, optional = true }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"], optional = true }
 tracing = { version = "0.1", optional = true }
 
