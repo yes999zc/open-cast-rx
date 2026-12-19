@@ -24,8 +24,8 @@ use crate::sendspin::roles::{
 };
 use crate::sendspin::session::{send_client_time, send_encrypted_json, SessionState};
 use crate::{
-    CastClockAnchor, CastError, CastProtocolKind, CastSink, HostLifecycleEvent, MonotonicClock,
-    PauseReason, StopReason,
+    CastClockAnchor, CastError, CastProtocolKind, CastSink, CastTimeSyncSample, HostLifecycleEvent,
+    MonotonicClock, PauseReason, StopReason,
 };
 
 #[derive(Debug, Deserialize)]
@@ -263,7 +263,17 @@ where
                         let completed = state.active_burst.take();
                         state.active_burst_deadline = None;
                         if let Some(b) = completed {
-                            let _ = state.time_filter.update_from_burst(&b);
+                            if let Some((_best, rtt_us)) =
+                                state.time_filter.update_from_burst_with_rtt(&b)
+                            {
+                                let sample = CastTimeSyncSample {
+                                    offset_us: state.time_filter.offset_us().round() as i64,
+                                    uncertainty_us: u64::from(state.time_filter.uncertainty_us()),
+                                    rtt_us,
+                                    synced: state.time_filter.is_ready(),
+                                };
+                                sink.on_time_sync(sample).await;
+                            }
                         }
                         if !state.initial_state_sent && state.time_filter.is_ready() {
                             let cs = state.build_client_state_envelope(

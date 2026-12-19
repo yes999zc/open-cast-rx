@@ -30,6 +30,7 @@ The adapter below demonstrates:
 - **Zero HTTP loopback & zero double decoding**: decoded `AudioStreamPacket`s flow directly into a bounded async audio channel.
 - **Stereo-to-mono downmix** (`(L + R) / 2` in `i32` without overflow) for single-speaker devices.
 - **`volume_cap`-clamped bidirectional volume**: hardware `volume_cap_percent` stays orthogonal to `muted`, and physical knob bursts use `CastStateFeedback::report_volume` (`watch`) so they never block or drop `HostLifecycleEvent::LocalStopped { reason: StopReason::Retreat, .. }`.
+- **Optional idle session & time-sync hooks**: `CastSink::on_session_connected`, `on_session_disconnected`, and `on_time_sync` default to no-ops, so slim adapters compile unchanged while hubs/consoles can observe connection status and Kalman clock-sync telemetry even before audio streams.
 
 ```rust
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};

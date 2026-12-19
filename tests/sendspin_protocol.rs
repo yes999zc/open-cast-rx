@@ -2,7 +2,7 @@
 
 #![cfg(feature = "sendspin")]
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,7 +12,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, Notify};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
@@ -31,8 +31,8 @@ use open_cast_rx::sendspin::{
 };
 use open_cast_rx::{
     AudioStreamPacket, BoxFuture, CastArtwork, CastCancelToken, CastClockAnchor, CastError,
-    CastMetadata, CastProtocolKind, CastSink, CastStateFeedback, HostLifecycleEvent,
-    MonotonicClock, StdMonotonicClock, StopReason,
+    CastMetadata, CastProtocolKind, CastSink, CastStateFeedback, CastTimeSyncSample,
+    HostLifecycleEvent, MonotonicClock, StdMonotonicClock, StopReason,
 };
 
 #[test]
@@ -1912,4 +1912,567 @@ async fn sendspin_dropped_server_time_recovers_via_burst_timeout_and_sends_clien
 
     cancel.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(2), client_task).await;
+}
+
+struct SteppedClock {
+    now_us: AtomicU64,
+    step_us: u64,
+}
+
+impl SteppedClock {
+    fn new(start_us: u64, step_us: u64) -> Self {
+        Self {
+            now_us: AtomicU64::new(start_us),
+            step_us,
+        }
+    }
+}
+
+impl MonotonicClock for SteppedClock {
+    fn now_us(&self) -> u64 {
+        self.now_us.fetch_add(self.step_us, Ordering::Relaxed)
+    }
+}
+
+struct SessionObservingSink {
+    connected: Mutex<Vec<(CastProtocolKind, String)>>,
+    disconnected: Mutex<Vec<(CastProtocolKind, String)>>,
+    time_syncs: Mutex<Vec<CastTimeSyncSample>>,
+    disconnect_notify: Notify,
+}
+
+impl SessionObservingSink {
+    fn new() -> Self {
+        Self {
+            connected: Mutex::new(Vec::new()),
+            disconnected: Mutex::new(Vec::new()),
+            time_syncs: Mutex::new(Vec::new()),
+            disconnect_notify: Notify::new(),
+        }
+    }
+}
+
+impl CastSink for SessionObservingSink {
+    fn on_stream_start<'a>(
+        &'a self,
+        _protocol: CastProtocolKind,
+        _stream_id: u64,
+        _sample_rate_hz: u32,
+        _channels: u8,
+        _initial_anchor: Option<CastClockAnchor>,
+    ) -> BoxFuture<'a, Result<(), CastError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn push_audio<'a>(
+        &'a self,
+        _packet: AudioStreamPacket,
+    ) -> BoxFuture<'a, Result<(), CastError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn on_stream_clear<'a>(
+        &'a self,
+        _stream_id: u64,
+        _from_local_us: Option<u64>,
+    ) -> BoxFuture<'a, Result<(), CastError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn on_stream_end<'a>(&'a self, _stream_id: u64) -> BoxFuture<'a, Result<(), CastError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn on_remote_volume<'a>(
+        &'a self,
+        volume_percent: Option<u8>,
+        muted: Option<bool>,
+    ) -> BoxFuture<'a, Result<(u8, bool), CastError>> {
+        Box::pin(async move { Ok((volume_percent.unwrap_or(50), muted.unwrap_or(false))) })
+    }
+
+    fn on_session_connected<'a>(
+        &'a self,
+        protocol: CastProtocolKind,
+        peer_name: &'a str,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            self.connected
+                .lock()
+                .await
+                .push((protocol, peer_name.to_owned()));
+        })
+    }
+
+    fn on_session_disconnected<'a>(
+        &'a self,
+        protocol: CastProtocolKind,
+        reason: &'a str,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            self.disconnected
+                .lock()
+                .await
+                .push((protocol, reason.to_owned()));
+            self.disconnect_notify.notify_one();
+        })
+    }
+
+    fn on_time_sync<'a>(&'a self, sample: CastTimeSyncSample) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            self.time_syncs.lock().await.push(sample);
+        })
+    }
+}
+
+async fn run_mock_sendspin_noise_handshake<T>(
+    ws: &mut tokio_tungstenite::WebSocketStream<T>,
+    server_kp: &StaticKeypair,
+) -> open_cast_rx::sendspin::NoiseSession
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let client_init_raw = match ws.next().await.unwrap().unwrap() {
+        Message::Text(t) => t.as_bytes().to_vec(),
+        other => panic!("expected client/init text, got {other:?}"),
+    };
+    let c_env = JsonEnvelope::parse_bytes(&client_init_raw).unwrap();
+    let client_pub = decode_b64url_32(c_env.payload["client_id"].as_str().unwrap()).unwrap();
+
+    let server_init_raw = JsonEnvelope::new(
+        "server/init",
+        &json!({ "server_id": server_kp.id(), "version": 1 }),
+    )
+    .unwrap()
+    .to_bytes()
+    .unwrap();
+    ws.send(Message::Text(
+        String::from_utf8(server_init_raw.clone()).unwrap().into(),
+    ))
+    .await
+    .unwrap();
+
+    let mut prologue = Vec::new();
+    prologue.extend_from_slice(&client_init_raw);
+    prologue.extend_from_slice(&server_init_raw);
+
+    let mut init = NoiseInitiatorHandshake::new(
+        server_kp,
+        &client_pub,
+        &prologue,
+        SENTINEL_PSK,
+        PskCategory::Sentinel,
+    )
+    .unwrap();
+    let msg1 = init.build_msg1().unwrap();
+    let m1_env = JsonEnvelope::new(
+        "noise/handshake",
+        &NoiseHandshakePayload {
+            data: URL_SAFE_NO_PAD.encode(&msg1),
+        },
+    )
+    .unwrap();
+    ws.send(Message::Text(
+        String::from_utf8(m1_env.to_bytes().unwrap())
+            .unwrap()
+            .into(),
+    ))
+    .await
+    .unwrap();
+
+    let msg2_raw = match ws.next().await.unwrap().unwrap() {
+        Message::Text(t) => t.as_bytes().to_vec(),
+        other => panic!("expected msg2 text, got {other:?}"),
+    };
+    let msg2_env = JsonEnvelope::parse_bytes(&msg2_raw).unwrap();
+    let msg2_bytes = URL_SAFE_NO_PAD
+        .decode(msg2_env.payload["data"].as_str().unwrap())
+        .unwrap();
+    init.process_msg2_and_finish(&msg2_bytes).unwrap()
+}
+
+async fn send_encrypted_test_json<T>(
+    ws: &mut tokio_tungstenite::WebSocketStream<T>,
+    noise: &mut open_cast_rx::sendspin::NoiseSession,
+    env: JsonEnvelope,
+) where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let frames = fragment_message(MSG_TYPE_JSON, &env.to_bytes().unwrap()).unwrap();
+    for pt in frames {
+        ws.send(Message::Binary(noise.encrypt(&pt).unwrap().into()))
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn idle_session_callbacks_clean_goodbye_and_real_time_sync() {
+    const TRUE_OFFSET_US: i64 = 250_000;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server_kp = StaticKeypair::generate().expect("server kp");
+    let client_kp = StaticKeypair::generate().expect("client kp");
+    let (state_seen_tx, state_seen_rx) = tokio::sync::oneshot::channel();
+
+    let server_task = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.expect("accept");
+        let mut ws = accept_async(tcp).await.expect("ws accept");
+        let mut noise = run_mock_sendspin_noise_handshake(&mut ws, &server_kp).await;
+        let mut defrag = Defragmenter::default();
+
+        // Send encrypted server/hello (no audio will ever be streamed in this test).
+        send_encrypted_test_json(
+            &mut ws,
+            &mut noise,
+            JsonEnvelope::new("server/hello", &json!({ "name": "Music Assistant Idle" })).unwrap(),
+        )
+        .await;
+
+        let ch_bin = match ws.next().await.unwrap().unwrap() {
+            Message::Binary(b) => b,
+            other => panic!("expected client/hello, got {other:?}"),
+        };
+        let DecodedFrame::Json(ch) = defrag
+            .push_plaintext(&noise.decrypt(&ch_bin).unwrap())
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected json client/hello");
+        };
+        assert_eq!(ch.msg_type, "client/hello");
+
+        send_encrypted_test_json(
+            &mut ws,
+            &mut noise,
+            JsonEnvelope::new(
+                "server/activate",
+                &json!({ "activities": ["playback"], "active_roles": ["player@v1"] }),
+            )
+            .unwrap(),
+        )
+        .await;
+
+        let mut time_count = 0usize;
+        let mut state_seen_tx = Some(state_seen_tx);
+        let mut goodbye_reason = None;
+
+        while let Some(Ok(msg)) = ws.next().await {
+            let Message::Binary(bin) = msg else {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+                continue;
+            };
+            let Some(DecodedFrame::Json(env)) = defrag
+                .push_plaintext(&noise.decrypt(&bin).unwrap())
+                .unwrap()
+            else {
+                continue;
+            };
+            match env.msg_type.as_str() {
+                "client/time" => {
+                    time_count += 1;
+                    let t1 = env.payload["client_transmitted"].as_i64().unwrap();
+                    let t2 = t1 + TRUE_OFFSET_US + 490;
+                    let t3 = t2 + 20;
+                    send_encrypted_test_json(
+                        &mut ws,
+                        &mut noise,
+                        JsonEnvelope::new(
+                            "server/time",
+                            &json!({
+                                "client_transmitted": t1,
+                                "server_received": t2,
+                                "server_transmitted": t3,
+                            }),
+                        )
+                        .unwrap(),
+                    )
+                    .await;
+                }
+                "client/state" => {
+                    if let Some(tx) = state_seen_tx.take() {
+                        let _ = tx.send(());
+                    }
+                }
+                "client/goodbye" => {
+                    goodbye_reason = env
+                        .payload
+                        .get("reason")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        (time_count, goodbye_reason)
+    });
+
+    let sink = Arc::new(SessionObservingSink::new());
+    let (_fb_tx, mut fb_rx) = CastStateFeedback::channel(50, false, 0, 8);
+    let clock = Arc::new(SteppedClock::new(1_000_000, 500));
+    let store = Arc::new(InMemoryPairingStore::new_random(5).unwrap());
+    let pairing = Arc::new(DefaultPairingHandler);
+    let cancel = CastCancelToken::new();
+    let cfg = SendspinConfig::new("Idle Observer", client_kp);
+
+    let (ws, _) = connect_async(format!("ws://{addr}/sendspin"))
+        .await
+        .expect("connect");
+
+    let sink_c = Arc::clone(&sink);
+    let cancel_c = cancel.clone();
+    let client_task = tokio::spawn(async move {
+        SendspinClient::run_single_session(
+            ws,
+            &cfg,
+            sink_c.as_ref(),
+            &mut fb_rx,
+            clock.as_ref(),
+            store.as_ref(),
+            pairing.as_ref(),
+            &cancel_c,
+        )
+        .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(3), state_seen_rx)
+        .await
+        .expect("initial time sync + client/state must complete promptly")
+        .expect("server received client/state");
+
+    // Verify callbacks fired while completely idle (zero audio streamed).
+    assert_eq!(
+        *sink.connected.lock().await,
+        vec![(
+            CastProtocolKind::Sendspin,
+            "Music Assistant Idle".to_owned()
+        )]
+    );
+    assert!(
+        sink.disconnected.lock().await.is_empty(),
+        "must not fire disconnect while session is active"
+    );
+    let syncs = sink.time_syncs.lock().await.clone();
+    assert_eq!(syncs.len(), 1);
+    assert_eq!(
+        syncs[0],
+        CastTimeSyncSample {
+            offset_us: TRUE_OFFSET_US,
+            uncertainty_us: 245,
+            rtt_us: 980,
+            synced: true,
+        }
+    );
+
+    // Clean goodbye via cancellation token.
+    cancel.cancel();
+    let client_res = tokio::time::timeout(Duration::from_secs(3), client_task)
+        .await
+        .expect("client session exits cleanly")
+        .expect("client join");
+    assert!(client_res.is_ok());
+
+    let (time_count, goodbye_reason) = tokio::time::timeout(Duration::from_secs(3), server_task)
+        .await
+        .expect("server exits cleanly")
+        .expect("server join");
+    assert_eq!(time_count, 8);
+    assert_eq!(goodbye_reason.as_deref(), Some("shutdown"));
+
+    assert_eq!(
+        *sink.disconnected.lock().await,
+        vec![(CastProtocolKind::Sendspin, "shutdown".to_owned())]
+    );
+}
+
+#[tokio::test]
+async fn idle_session_abrupt_drop_fires_disconnect_once_and_pre_hello_drop_fires_never() {
+    // Part A: Abrupt socket drop after server/hello + server/time burst (server-initiated path).
+    let listener = SendspinServerListener::bind("127.0.0.1:0".parse().unwrap(), "/sendspin")
+        .await
+        .expect("bind listener");
+    let listen_addr = listener.local_addr().expect("local_addr");
+    let server_kp = StaticKeypair::generate().expect("server kp");
+    let client_kp = StaticKeypair::generate().expect("client kp");
+
+    let sink = Arc::new(SessionObservingSink::new());
+    let (_fb_tx, fb_rx) = CastStateFeedback::channel(50, false, 0, 8);
+    let clock = Arc::new(SteppedClock::new(2_000_000, 500));
+    let store = Arc::new(InMemoryPairingStore::new_random(5).unwrap());
+    let pairing = Arc::new(DefaultPairingHandler);
+    let cancel = CastCancelToken::new();
+    let cfg = SendspinConfig::new("Server-Init Idle", client_kp);
+
+    let listener_task = tokio::spawn(listener.run(
+        cfg,
+        Arc::clone(&sink),
+        fb_rx,
+        clock,
+        store,
+        pairing,
+        cancel.clone(),
+    ));
+
+    let server_task = tokio::spawn(async move {
+        let (mut ws, _) = connect_async(format!("ws://{listen_addr}/sendspin"))
+            .await
+            .expect("server connects to client listener");
+        let mut noise = run_mock_sendspin_noise_handshake(&mut ws, &server_kp).await;
+        let mut defrag = Defragmenter::default();
+
+        send_encrypted_test_json(
+            &mut ws,
+            &mut noise,
+            JsonEnvelope::new("server/hello", &json!({ "name": "Abrupt Peer" })).unwrap(),
+        )
+        .await;
+
+        let ch_bin = match ws.next().await.unwrap().unwrap() {
+            Message::Binary(b) => b,
+            other => panic!("expected client/hello, got {other:?}"),
+        };
+        let _ = defrag
+            .push_plaintext(&noise.decrypt(&ch_bin).unwrap())
+            .unwrap();
+
+        send_encrypted_test_json(
+            &mut ws,
+            &mut noise,
+            JsonEnvelope::new(
+                "server/activate",
+                &json!({ "activities": ["playback"], "active_roles": ["player@v1"] }),
+            )
+            .unwrap(),
+        )
+        .await;
+
+        loop {
+            let Message::Binary(bin) = ws.next().await.unwrap().unwrap() else {
+                continue;
+            };
+            let Some(DecodedFrame::Json(env)) = defrag
+                .push_plaintext(&noise.decrypt(&bin).unwrap())
+                .unwrap()
+            else {
+                continue;
+            };
+            match env.msg_type.as_str() {
+                "client/time" => {
+                    let t1 = env.payload["client_transmitted"].as_i64().unwrap();
+                    let t2 = t1 - 120_000 + 490;
+                    let t3 = t2 + 20;
+                    send_encrypted_test_json(
+                        &mut ws,
+                        &mut noise,
+                        JsonEnvelope::new(
+                            "server/time",
+                            &json!({
+                                "client_transmitted": t1,
+                                "server_received": t2,
+                                "server_transmitted": t3,
+                            }),
+                        )
+                        .unwrap(),
+                    )
+                    .await;
+                }
+                "client/state" => {
+                    // Abruptly drop TCP socket without sending WS Close or server/goodbye.
+                    drop(ws);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let disconnected_notified = sink.disconnect_notify.notified();
+    tokio::pin!(disconnected_notified);
+
+    tokio::time::timeout(Duration::from_secs(3), server_task)
+        .await
+        .expect("server completes burst and drops")
+        .expect("server join");
+
+    if sink.disconnected.lock().await.is_empty() {
+        tokio::time::timeout(Duration::from_secs(2), disconnected_notified)
+            .await
+            .expect("timed out waiting for on_session_disconnected after abrupt drop");
+    }
+
+    cancel.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), listener_task).await;
+
+    assert_eq!(
+        *sink.connected.lock().await,
+        vec![(CastProtocolKind::Sendspin, "Abrupt Peer".to_owned())]
+    );
+    assert_eq!(
+        *sink.disconnected.lock().await,
+        vec![(CastProtocolKind::Sendspin, "transport_closed".to_owned())]
+    );
+    let syncs = sink.time_syncs.lock().await.clone();
+    assert_eq!(syncs.len(), 1);
+    assert_eq!(
+        syncs[0],
+        CastTimeSyncSample {
+            offset_us: -120_000,
+            uncertainty_us: 245,
+            rtt_us: 980,
+            synced: true,
+        }
+    );
+
+    // Part B: Abrupt drop BEFORE server/hello must fire NEITHER connected NOR disconnected.
+    let pre_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let pre_addr = pre_listener.local_addr().expect("addr");
+    let pre_server_kp = StaticKeypair::generate().expect("server kp");
+    let pre_client_kp = StaticKeypair::generate().expect("client kp");
+
+    let pre_server = tokio::spawn(async move {
+        let (tcp, _) = pre_listener.accept().await.expect("accept");
+        let mut ws = accept_async(tcp).await.expect("ws accept");
+        let _noise = run_mock_sendspin_noise_handshake(&mut ws, &pre_server_kp).await;
+        // Drop immediately before sending server/hello.
+        drop(ws);
+    });
+
+    let pre_sink = Arc::new(SessionObservingSink::new());
+    let (_pre_fb_tx, mut pre_fb_rx) = CastStateFeedback::channel(50, false, 0, 8);
+    let pre_clock = Arc::new(SteppedClock::new(3_000_000, 500));
+    let pre_store = Arc::new(InMemoryPairingStore::new_random(5).unwrap());
+    let pre_pairing = Arc::new(DefaultPairingHandler);
+    let pre_cancel = CastCancelToken::new();
+    let pre_cfg = SendspinConfig::new("Pre-Hello Drop", pre_client_kp);
+
+    let (pre_ws, _) = connect_async(format!("ws://{pre_addr}/sendspin"))
+        .await
+        .expect("connect");
+    let pre_res = SendspinClient::run_single_session(
+        pre_ws,
+        &pre_cfg,
+        pre_sink.as_ref(),
+        &mut pre_fb_rx,
+        pre_clock.as_ref(),
+        pre_store.as_ref(),
+        pre_pairing.as_ref(),
+        &pre_cancel,
+    )
+    .await;
+    assert!(pre_res.is_err());
+    let _ = pre_server.await;
+
+    assert!(
+        pre_sink.connected.lock().await.is_empty(),
+        "on_session_connected must not fire before server/hello"
+    );
+    assert!(
+        pre_sink.disconnected.lock().await.is_empty(),
+        "on_session_disconnected must never fire if on_session_connected did not fire"
+    );
+    assert!(pre_sink.time_syncs.lock().await.is_empty());
 }

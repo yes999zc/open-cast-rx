@@ -82,11 +82,17 @@ impl TimeMeasurement {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BurstExchange {
+    measurement: TimeMeasurement,
+    rtt_us: u64,
+}
+
 /// Collects a burst of at least [`MIN_TIME_SYNC_BURST_SAMPLES`] exchanges and selects the single
 /// measurement with the lowest `max_error_us > 0` (`messaging.md`).
 #[derive(Debug, Default)]
 pub struct TimeBurstCollector {
-    samples: Vec<TimeMeasurement>,
+    samples: Vec<BurstExchange>,
     timed_out: bool,
 }
 
@@ -100,8 +106,14 @@ impl TimeBurstCollector {
     /// Record one completed `client/time` <-> `server/time` exchange.
     pub fn push_exchange(&mut self, t1: i64, t2: i64, t3: i64, t4: i64) {
         if !self.timed_out {
-            self.samples
-                .push(TimeMeasurement::from_exchange(t1, t2, t3, t4));
+            let measurement = TimeMeasurement::from_exchange(t1, t2, t3, t4);
+            let rtt_us = (t4.saturating_sub(t1))
+                .saturating_sub(t3.saturating_sub(t2))
+                .max(0) as u64;
+            self.samples.push(BurstExchange {
+                measurement,
+                rtt_us,
+            });
         }
     }
 
@@ -126,14 +138,22 @@ impl TimeBurstCollector {
     /// with the lowest `max_error_us > 0`.
     #[must_use]
     pub fn finish(&self) -> Option<TimeMeasurement> {
+        self.finish_with_rtt().map(|(m, _)| m)
+    }
+
+    /// Finalize the burst and return both the selected measurement and its exact network RTT
+    /// `(T4 - T1) - (T3 - T2)` in microseconds.
+    #[must_use]
+    pub fn finish_with_rtt(&self) -> Option<(TimeMeasurement, u64)> {
         if self.timed_out || self.samples.len() < MIN_TIME_SYNC_BURST_SAMPLES {
             return None;
         }
         self.samples
             .iter()
             .copied()
-            .filter(|m| m.max_error_us > 0)
-            .min_by_key(|m| m.max_error_us)
+            .filter(|s| s.measurement.max_error_us > 0)
+            .min_by_key(|s| (s.measurement.max_error_us, s.rtt_us))
+            .map(|s| (s.measurement, s.rtt_us))
     }
 }
 
@@ -274,6 +294,16 @@ impl TimeFilter {
     pub fn update_from_burst(&mut self, burst: &TimeBurstCollector) -> Option<TimeMeasurement> {
         let best = burst.finish()?;
         self.update(best).then_some(best)
+    }
+
+    /// Feed a completed [`TimeBurstCollector`]; returns the selected measurement and its exact
+    /// network round-trip time in microseconds if valid and applied.
+    pub fn update_from_burst_with_rtt(
+        &mut self,
+        burst: &TimeBurstCollector,
+    ) -> Option<(TimeMeasurement, u64)> {
+        let (best, rtt_us) = burst.finish_with_rtt()?;
+        self.update(best).then_some((best, rtt_us))
     }
 
     /// Translate a client timestamp (local µs) into the server's clock domain (µs).
