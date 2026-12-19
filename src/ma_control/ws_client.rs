@@ -19,13 +19,16 @@ use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::ma_control::types::{
-    MaControlConfig, MaMediaType, MaPlayer, MaPushEvent, MaQueueCommand, MaQueueOption,
-    MaSearchResults, MaServerInfo,
+    MaControlConfig, MaMediaItem, MaMediaType, MaPlayer, MaPushEvent, MaQueueCommand,
+    MaQueueOption, MaSearchResults, MaServerInfo,
 };
 use crate::{BoxFuture, CastCancelToken, CastControl, CastControlCmd, CastError};
 
 /// Upper bound on concurrent in-flight WS RPC entries to prevent unbounded memory growth.
 const MAX_PENDING_RPCS: usize = 256;
+
+/// Upper bound on items requested per `music/radios/library_items` RPC.
+const MAX_RADIO_LIBRARY_ITEMS_LIMIT: usize = 500;
 
 enum SupervisorMsg {
     Rpc(OutgoingRpc),
@@ -217,6 +220,24 @@ impl MaControlClient {
         let val = self.send_rpc("music/search", Value::Object(args)).await?;
         serde_json::from_value(val)
             .map_err(|e| CastError::Protocol(format!("malformed music/search response: {e}")))
+    }
+
+    /// List radio stations from the Music Assistant library (`music/radios/library_items`).
+    ///
+    /// `limit` is clamped to `1..=500` to keep responses bounded.
+    pub async fn radio_library_items(&self, limit: usize) -> Result<Vec<MaMediaItem>, CastError> {
+        let bounded_limit = limit.clamp(1, MAX_RADIO_LIBRARY_ITEMS_LIMIT);
+        let val = self
+            .send_rpc(
+                "music/radios/library_items",
+                json!({ "limit": bounded_limit }),
+            )
+            .await?;
+        serde_json::from_value(val).map_err(|e| {
+            CastError::Protocol(format!(
+                "malformed music/radios/library_items response: {e}"
+            ))
+        })
     }
 
     /// Play a media URI on `player_id`'s queue (`player_queues/play_media`).

@@ -410,3 +410,297 @@ async fn ma_http_fallback_blocks_302_redirect_ssrf_and_handles_plain_401() {
 
     let _ = tokio::time::timeout(Duration::from_secs(2), http_server).await;
 }
+
+#[tokio::test]
+async fn ma_ws_client_search_podcasts_audiobooks_and_radio() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.expect("accept");
+        let mut ws = accept_async(tcp).await.expect("ws accept");
+        ws.send(Message::Text(
+            json!({ "server_id": "srv", "server_version": "2.11.1" })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+
+        while let Some(Ok(Message::Text(txt))) = ws.next().await {
+            let req: Value = serde_json::from_str(&txt).unwrap();
+            let id = req["message_id"].as_str().unwrap().to_owned();
+            let cmd = req["command"].as_str().unwrap();
+
+            if cmd == "auth" {
+                ws.send(Message::Text(
+                    json!({ "message_id": id, "result": { "authenticated": true } })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                continue;
+            }
+
+            assert_eq!(cmd, "music/search");
+            let query = req["args"]["search_query"].as_str().unwrap();
+            let resp = match query {
+                "History" => {
+                    assert_eq!(req["args"]["media_types"], json!(["podcast", "audiobook"]));
+                    assert_eq!(req["args"]["limit"], json!(10));
+                    json!({
+                        "message_id": id,
+                        "result": {
+                            "podcasts": [{
+                                "item_id": "pod-7",
+                                "provider": "podcastfeed",
+                                "name": "History Daily",
+                                "uri": "podcastfeed://podcast/pod-7",
+                                "media_type": "podcast"
+                            }],
+                            "audiobooks": [{
+                                "item_id": "ab-9",
+                                "provider": "audiobookshelf",
+                                "name": "A Short History",
+                                "uri": "audiobookshelf://audiobook/ab-9",
+                                "media_type": "audiobook"
+                            }]
+                        }
+                    })
+                }
+                "News" => {
+                    assert_eq!(req["args"]["media_types"], json!(["radio"]));
+                    assert_eq!(req["args"]["limit"], json!(5));
+                    json!({
+                        "message_id": id,
+                        "result": {
+                            "radio": [{
+                                "item_id": "rad-3",
+                                "provider": "radiobrowser",
+                                "name": "World News Radio",
+                                "uri": "radiobrowser://radio/rad-3",
+                                "media_type": "radio"
+                            }]
+                        }
+                    })
+                }
+                "Nothing" => {
+                    assert_eq!(req["args"]["media_types"], json!(["podcast", "audiobook"]));
+                    json!({ "message_id": id, "result": {} })
+                }
+                "Malformed" => {
+                    json!({ "message_id": id, "result": "unexpected-string-payload" })
+                }
+                other => panic!("unexpected search query: {other}"),
+            };
+            ws.send(Message::Text(resp.to_string().into()))
+                .await
+                .unwrap();
+        }
+    });
+
+    let cfg = MaControlConfig::new(format!("ws://{addr}/ws"))
+        .with_bearer_token(MaBearerToken::new("tok"));
+    let cancel = CastCancelToken::new();
+    let client = MaControlClient::connect(cfg, cancel.clone())
+        .await
+        .expect("connect");
+
+    let spoken = client
+        .search(
+            "History",
+            &[MaMediaType::Podcast, MaMediaType::Audiobook],
+            10,
+        )
+        .await
+        .expect("search podcasts and audiobooks");
+    assert!(!spoken.is_empty());
+    assert!(spoken.tracks.is_empty());
+    assert!(spoken.radio.is_empty());
+    assert_eq!(spoken.podcasts.len(), 1);
+    assert_eq!(spoken.podcasts[0].uri, "podcastfeed://podcast/pod-7");
+    assert_eq!(spoken.audiobooks.len(), 1);
+    assert_eq!(spoken.audiobooks[0].uri, "audiobookshelf://audiobook/ab-9");
+
+    let radio = client
+        .search("News", &[MaMediaType::Radio], 5)
+        .await
+        .expect("search radio");
+    assert!(!radio.is_empty());
+    assert_eq!(radio.radio.len(), 1);
+    assert_eq!(radio.radio[0].name, "World News Radio");
+    assert!(radio.podcasts.is_empty());
+    assert!(radio.audiobooks.is_empty());
+
+    let empty = client
+        .search(
+            "Nothing",
+            &[MaMediaType::Podcast, MaMediaType::Audiobook],
+            5,
+        )
+        .await
+        .expect("empty search");
+    assert!(empty.is_empty());
+
+    let malformed = client
+        .search("Malformed", &[MaMediaType::Podcast], 5)
+        .await
+        .expect_err("malformed search payload must fail");
+    assert!(matches!(malformed, CastError::Protocol(_)));
+
+    cancel.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+}
+
+#[tokio::test]
+async fn ma_ws_client_radio_library_items_round_trip_bounds_and_errors() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let secret_token = "ma_radio_secret_token_never_leak_999";
+    let server_secret = secret_token.to_owned();
+
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.expect("accept");
+        let mut ws = accept_async(tcp).await.expect("ws accept");
+        ws.send(Message::Text(
+            json!({ "server_id": "srv", "server_version": "2.11.1" })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+
+        let mut call_index = 0usize;
+        while let Some(Ok(Message::Text(txt))) = ws.next().await {
+            let req: Value = serde_json::from_str(&txt).unwrap();
+            let id = req["message_id"].as_str().unwrap().to_owned();
+            let cmd = req["command"].as_str().unwrap();
+
+            if cmd == "auth" {
+                ws.send(Message::Text(
+                    json!({ "message_id": id, "result": { "authenticated": true } })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                continue;
+            }
+
+            assert_eq!(cmd, "music/radios/library_items");
+            call_index += 1;
+            let resp = match call_index {
+                1 => {
+                    assert_eq!(req["args"]["limit"], json!(25));
+                    json!({
+                        "message_id": id,
+                        "result": [
+                            {
+                                "item_id": "10",
+                                "provider": "library",
+                                "name": "Classical FM",
+                                "uri": "library://radio/10",
+                                "media_type": "radio",
+                                "favorite": true
+                            },
+                            {
+                                "item_id": "11",
+                                "provider": "library",
+                                "name": "Traffic Radio",
+                                "uri": "library://radio/11",
+                                "media_type": "radio"
+                            }
+                        ]
+                    })
+                }
+                2 => {
+                    // limit=0 clamped to 1, empty library array.
+                    assert_eq!(req["args"]["limit"], json!(1));
+                    json!({ "message_id": id, "result": [] })
+                }
+                3 => {
+                    // limit=10_000 clamped to 500.
+                    assert_eq!(req["args"]["limit"], json!(500));
+                    json!({ "message_id": id, "result": [] })
+                }
+                4 => {
+                    // Malformed non-array payload must return Protocol error.
+                    json!({ "message_id": id, "result": { "items": [] } })
+                }
+                5 => {
+                    // RPC error must return Control error.
+                    json!({
+                        "message_id": id,
+                        "error_code": 1,
+                        "details": "radio provider unavailable"
+                    })
+                }
+                6 => {
+                    // Auth error echoing secret must redact details.
+                    json!({
+                        "message_id": id,
+                        "error_code": 20,
+                        "details": format!("token rejected: {server_secret}")
+                    })
+                }
+                other => panic!("unexpected radio_library_items call #{other}"),
+            };
+            ws.send(Message::Text(resp.to_string().into()))
+                .await
+                .unwrap();
+        }
+    });
+
+    let cfg = MaControlConfig::new(format!("ws://{addr}/ws"))
+        .with_bearer_token(MaBearerToken::new(secret_token));
+    let cancel = CastCancelToken::new();
+    let client = MaControlClient::connect(cfg, cancel.clone())
+        .await
+        .expect("connect");
+
+    let items = client
+        .radio_library_items(25)
+        .await
+        .expect("radio_library_items populated");
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].item_id, "10");
+    assert_eq!(items[0].name, "Classical FM");
+    assert_eq!(items[0].uri, "library://radio/10");
+    assert_eq!(items[1].uri, "library://radio/11");
+
+    let empty_min = client
+        .radio_library_items(0)
+        .await
+        .expect("limit 0 clamped to 1");
+    assert!(empty_min.is_empty());
+
+    let empty_max = client
+        .radio_library_items(10_000)
+        .await
+        .expect("limit 10_000 clamped to 500");
+    assert!(empty_max.is_empty());
+
+    let malformed = client
+        .radio_library_items(10)
+        .await
+        .expect_err("malformed non-array response must fail");
+    assert!(matches!(malformed, CastError::Protocol(_)));
+
+    let rpc_err = client
+        .radio_library_items(10)
+        .await
+        .expect_err("rpc error must propagate");
+    assert!(matches!(rpc_err, CastError::Control(_)));
+
+    let auth_err = client
+        .radio_library_items(10)
+        .await
+        .expect_err("auth error must fail and redact token");
+    assert!(matches!(auth_err, CastError::Auth(_)));
+    assert!(!format!("{auth_err}").contains(secret_token));
+    assert!(!format!("{auth_err:?}").contains(secret_token));
+
+    cancel.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+}

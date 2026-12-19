@@ -211,6 +211,26 @@ pub struct MaSearchResults {
     /// Matching radio stations.
     #[serde(default)]
     pub radio: Vec<MaMediaItem>,
+    /// Matching podcasts.
+    #[serde(default)]
+    pub podcasts: Vec<MaMediaItem>,
+    /// Matching audiobooks.
+    #[serde(default)]
+    pub audiobooks: Vec<MaMediaItem>,
+}
+
+impl MaSearchResults {
+    /// Return `true` when all search result categories are empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.artists.is_empty()
+            && self.albums.is_empty()
+            && self.tracks.is_empty()
+            && self.playlists.is_empty()
+            && self.radio.is_empty()
+            && self.podcasts.is_empty()
+            && self.audiobooks.is_empty()
+    }
 }
 
 /// Queue insertion mode for `player_queues/play_media`.
@@ -276,4 +296,131 @@ pub enum MaPushEvent {
         /// Event `data` payload.
         data: Value,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{MaMediaItem, MaMediaType, MaSearchResults};
+
+    #[test]
+    fn search_results_deserializes_podcasts_and_audiobooks_with_unknown_fields() {
+        let payload = json!({
+            "radio": [{
+                "item_id": "r1",
+                "provider": "radiobrowser",
+                "name": "Jazz FM",
+                "uri": "radiobrowser://radio/r1",
+                "media_type": "radio",
+                "provider_mappings": []
+            }],
+            "podcasts": [{
+                "item_id": "p1",
+                "provider": "podcastfeed",
+                "name": "Science Weekly",
+                "uri": "podcastfeed://podcast/p1",
+                "media_type": "podcast",
+                "metadata": { "description": "Weekly science news" }
+            }],
+            "audiobooks": [{
+                "item_id": "a1",
+                "provider": "audiobookshelf",
+                "name": "Dune",
+                "uri": "audiobookshelf://audiobook/a1",
+                "media_type": "audiobook",
+                "authors": ["Frank Herbert"]
+            }]
+        });
+
+        let parsed: MaSearchResults = serde_json::from_value(payload).expect("deserialize");
+        assert!(!parsed.is_empty());
+        assert!(parsed.artists.is_empty());
+        assert!(parsed.albums.is_empty());
+        assert!(parsed.tracks.is_empty());
+        assert!(parsed.playlists.is_empty());
+        assert_eq!(parsed.radio.len(), 1);
+        assert_eq!(parsed.radio[0].uri, "radiobrowser://radio/r1");
+        assert_eq!(parsed.podcasts.len(), 1);
+        assert_eq!(parsed.podcasts[0].item_id, "p1");
+        assert_eq!(parsed.podcasts[0].name, "Science Weekly");
+        assert_eq!(parsed.podcasts[0].uri, "podcastfeed://podcast/p1");
+        assert_eq!(parsed.podcasts[0].media_type, "podcast");
+        assert_eq!(parsed.audiobooks.len(), 1);
+        assert_eq!(parsed.audiobooks[0].item_id, "a1");
+        assert_eq!(parsed.audiobooks[0].name, "Dune");
+        assert_eq!(parsed.audiobooks[0].uri, "audiobookshelf://audiobook/a1");
+        assert_eq!(parsed.audiobooks[0].media_type, "audiobook");
+    }
+
+    #[test]
+    fn search_results_omitted_fields_default_empty_and_is_empty_covers_all_buckets() {
+        let empty: MaSearchResults = serde_json::from_value(json!({})).expect("empty object");
+        assert!(empty.is_empty());
+        assert_eq!(empty, MaSearchResults::default());
+
+        let legacy_payload = json!({
+            "tracks": [{
+                "item_id": "1",
+                "provider": "library",
+                "name": "Track One",
+                "uri": "library://track/1",
+                "media_type": "track"
+            }]
+        });
+        let legacy: MaSearchResults =
+            serde_json::from_value(legacy_payload).expect("legacy search payload");
+        assert!(!legacy.is_empty());
+        assert!(legacy.podcasts.is_empty());
+        assert!(legacy.audiobooks.is_empty());
+
+        let sample = MaMediaItem {
+            item_id: "id".to_owned(),
+            provider: "library".to_owned(),
+            name: "Sample".to_owned(),
+            uri: "library://item/id".to_owned(),
+            media_type: "podcast".to_owned(),
+        };
+
+        let mut only_podcasts = MaSearchResults::default();
+        only_podcasts.podcasts.push(sample.clone());
+        assert!(!only_podcasts.is_empty());
+
+        let mut only_audiobooks = MaSearchResults::default();
+        only_audiobooks.audiobooks.push(sample.clone());
+        assert!(!only_audiobooks.is_empty());
+
+        let mut only_radio = MaSearchResults::default();
+        only_radio.radio.push(sample);
+        assert!(!only_radio.is_empty());
+    }
+
+    #[test]
+    fn media_type_serde_matches_ma_wire_names() {
+        let types = [
+            MaMediaType::Track,
+            MaMediaType::Album,
+            MaMediaType::Artist,
+            MaMediaType::Playlist,
+            MaMediaType::Radio,
+            MaMediaType::Podcast,
+            MaMediaType::Audiobook,
+        ];
+        let encoded = serde_json::to_value(types).expect("serialize media types");
+        assert_eq!(
+            encoded,
+            json!([
+                "track",
+                "album",
+                "artist",
+                "playlist",
+                "radio",
+                "podcast",
+                "audiobook"
+            ])
+        );
+        let decoded: Vec<MaMediaType> =
+            serde_json::from_value(encoded).expect("deserialize media types");
+        assert_eq!(decoded, types);
+    }
 }
