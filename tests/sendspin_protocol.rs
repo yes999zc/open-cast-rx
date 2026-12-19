@@ -16,7 +16,7 @@ use tokio::sync::{mpsc, Mutex, Notify};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{accept_async, connect_async};
+use tokio_tungstenite::{accept_async, client_async, connect_async};
 
 use open_cast_rx::sendspin::{
     compute_pair_commit_b, compute_psk_id, decode_b64url_32, derive_dynamic_code_digits,
@@ -2475,4 +2475,166 @@ async fn idle_session_abrupt_drop_fires_disconnect_once_and_pre_hello_drop_fires
         "on_session_disconnected must never fire if on_session_connected did not fire"
     );
     assert!(pre_sink.time_syncs.lock().await.is_empty());
+}
+
+struct StallableStream<T> {
+    inner: T,
+    stalled: Arc<AtomicBool>,
+}
+
+impl<T: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for StallableStream<T> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.stalled.load(Ordering::SeqCst) {
+            return std::task::Poll::Pending;
+        }
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for StallableStream<T> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.stalled.load(Ordering::SeqCst) {
+            return std::task::Poll::Pending;
+        }
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.stalled.load(Ordering::SeqCst) {
+            return std::task::Poll::Pending;
+        }
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.stalled.load(Ordering::SeqCst) {
+            return std::task::Poll::Pending;
+        }
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[tokio::test]
+async fn stalled_peer_graceful_cancel_returns_promptly_and_fires_disconnect_once() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server_kp = StaticKeypair::generate().expect("server kp");
+    let client_kp = StaticKeypair::generate().expect("client kp");
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let (release_server_tx, release_server_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let server_task = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.expect("accept");
+        let mut ws = accept_async(tcp).await.expect("ws accept");
+        let mut noise = run_mock_sendspin_noise_handshake(&mut ws, &server_kp).await;
+        let mut defrag = Defragmenter::default();
+
+        send_encrypted_test_json(
+            &mut ws,
+            &mut noise,
+            JsonEnvelope::new("server/hello", &json!({ "name": "Stalled Peer" })).unwrap(),
+        )
+        .await;
+
+        let ch_bin = match ws.next().await.unwrap().unwrap() {
+            Message::Binary(b) => b,
+            other => panic!("expected client/hello, got {other:?}"),
+        };
+        let _ = defrag
+            .push_plaintext(&noise.decrypt(&ch_bin).unwrap())
+            .unwrap();
+
+        send_encrypted_test_json(
+            &mut ws,
+            &mut noise,
+            JsonEnvelope::new(
+                "server/activate",
+                &json!({ "activities": ["playback"], "active_roles": ["player@v1"] }),
+            )
+            .unwrap(),
+        )
+        .await;
+
+        // Wait for the client's first client/time so we know it entered the active loop,
+        // then stop reading/replying entirely to stall graceful shutdown.
+        let _ = ws.next().await;
+        let _ = ready_tx.send(());
+        let _ = release_server_rx.await;
+        drop(ws);
+    });
+
+    let stalled = Arc::new(AtomicBool::new(false));
+    let tcp = tokio::net::TcpStream::connect(addr).await.expect("tcp");
+    let stream = StallableStream {
+        inner: tcp,
+        stalled: Arc::clone(&stalled),
+    };
+    let (ws, _) = client_async(format!("ws://{addr}/sendspin"), stream)
+        .await
+        .expect("ws client handshake");
+
+    let sink = Arc::new(SessionObservingSink::new());
+    let (_fb_tx, mut fb_rx) = CastStateFeedback::channel(50, false, 0, 8);
+    let clock = Arc::new(SteppedClock::new(4_000_000, 500));
+    let store = Arc::new(InMemoryPairingStore::new_random(5).unwrap());
+    let pairing = Arc::new(DefaultPairingHandler);
+    let cancel = CastCancelToken::new();
+    let cfg = SendspinConfig::new("Stall Observer", client_kp);
+
+    let sink_c = Arc::clone(&sink);
+    let cancel_c = cancel.clone();
+    let client_task = tokio::spawn(async move {
+        SendspinClient::run_single_session(
+            ws,
+            &cfg,
+            sink_c.as_ref(),
+            &mut fb_rx,
+            clock.as_ref(),
+            store.as_ref(),
+            pairing.as_ref(),
+            &cancel_c,
+        )
+        .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(3), ready_rx)
+        .await
+        .expect("session reached active loop")
+        .expect("ready signal");
+
+    // Simulate a blackholed TCP peer whose writes/flush/close stall indefinitely.
+    stalled.store(true, Ordering::SeqCst);
+    cancel.cancel();
+
+    let client_res = tokio::time::timeout(Duration::from_secs(3), client_task)
+        .await
+        .expect("bounded graceful close must return promptly even when peer stalls")
+        .expect("client join");
+    assert!(client_res.is_ok());
+
+    assert_eq!(
+        *sink.connected.lock().await,
+        vec![(CastProtocolKind::Sendspin, "Stalled Peer".to_owned())]
+    );
+    assert_eq!(
+        *sink.disconnected.lock().await,
+        vec![(CastProtocolKind::Sendspin, "shutdown".to_owned())]
+    );
+
+    let _ = release_server_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
 }

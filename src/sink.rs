@@ -39,7 +39,8 @@ pub struct CastClockAnchor {
 pub struct CastTimeSyncSample {
     /// Estimated clock offset (`server_clock - client_clock`) in microseconds.
     pub offset_us: i64,
-    /// Estimated offset standard deviation (`sigma_o = sqrt(P_oo)`) in microseconds.
+    /// Estimated offset standard deviation (`sigma_o = sqrt(P_oo)`), rounded up to integer
+    /// microseconds (consistent with [`CastClockAnchor::uncertainty_us`]).
     pub uncertainty_us: u64,
     /// Measured network round-trip time of the selected sync exchange in microseconds.
     pub rtt_us: u64,
@@ -194,8 +195,11 @@ pub trait CastSink: Send + Sync + 'static {
     /// Optional hook called when a previously connected cast session terminates (clean goodbye,
     /// cancellation, socket EOF, or error).
     ///
-    /// Guaranteed to fire at most once per session and only when [`Self::on_session_connected`]
-    /// fired for that session.
+    /// Guaranteed to fire at most once per session on all returning session exit paths (including
+    /// bounded graceful shutdown on cancellation) and only when [`Self::on_session_connected`]
+    /// fired for that session. Callers SHOULD shut down receivers via [`crate::CastCancelToken`]
+    /// rather than `JoinHandle::abort()` or an outer timeout; if a caller ever force-aborts the
+    /// session task, it MUST clear its own connected state in teardown as defense-in-depth.
     fn on_session_disconnected<'a>(
         &'a self,
         _protocol: CastProtocolKind,

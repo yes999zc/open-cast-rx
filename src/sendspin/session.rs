@@ -38,6 +38,27 @@ use crate::{
 
 const MAX_PEER_NAME_CHARS: usize = 64;
 
+/// Total upper bound for sending `client/goodbye` and completing the WebSocket close handshake
+/// on graceful shutdown so a stalled peer cannot wedge teardown or skip `on_session_disconnected`.
+pub(crate) const GRACEFUL_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+
+pub(crate) async fn send_goodbye_and_close<T>(
+    ws: &mut WebSocketStream<T>,
+    noise: &mut NoiseSession,
+    reason: &str,
+) where
+    T: AsyncRead + AsyncWrite + Unpin,
+{
+    let Ok(goodbye) = JsonEnvelope::new("client/goodbye", &json!({ "reason": reason })) else {
+        return;
+    };
+    let _ = timeout(GRACEFUL_CLOSE_TIMEOUT, async {
+        let _ = send_encrypted_json(ws, noise, &goodbye).await;
+        let _ = ws.close(None).await;
+    })
+    .await;
+}
+
 fn extract_server_hello_name(payload: &Value) -> String {
     let cleaned: String = payload
         .get("name")
@@ -253,12 +274,18 @@ where
     let client_hello = build_client_hello(config, &supported_roles, pairing_handler)?;
     send_encrypted_json(&mut ws, &mut noise, &client_hello).await?;
 
-    let initial_activate_env = timeout(
-        config.handshake_timeout,
-        recv_expected_json(&mut ws, &mut noise, &mut defrag, "server/activate"),
-    )
-    .await
-    .map_err(|_| CastError::Timeout("waiting for initial server/activate".to_owned()))??;
+    let initial_activate_env = tokio::select! {
+        _ = cancel.cancelled() => {
+            send_goodbye_and_close(&mut ws, &mut noise, "shutdown").await;
+            return Ok(());
+        }
+        res = timeout(
+            config.handshake_timeout,
+            recv_expected_json(&mut ws, &mut noise, &mut defrag, "server/activate"),
+        ) => {
+            res.map_err(|_| CastError::Timeout("waiting for initial server/activate".to_owned()))??
+        }
+    };
 
     let (init_vol, init_muted) = *volume_rx.borrow_and_update();
     let init_delay = (*delay_rx.borrow_and_update()).min(MAX_PLAYER_DELAY_MS);
@@ -342,9 +369,7 @@ where
 
         tokio::select! {
             _ = cancel.cancelled() => {
-                let goodbye = JsonEnvelope::new("client/goodbye", &json!({ "reason": "shutdown" }))?;
-                let _ = send_encrypted_json(&mut ws, &mut noise, &goodbye).await;
-                let _ = ws.close(None).await;
+                send_goodbye_and_close(&mut ws, &mut noise, "shutdown").await;
                 return Ok(());
             }
             _ = async {
