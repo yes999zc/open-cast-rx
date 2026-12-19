@@ -8,7 +8,7 @@ use std::time::Duration;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::Semaphore;
-use tokio::time::{interval, timeout, MissedTickBehavior};
+use tokio::time::{interval, sleep, timeout, MissedTickBehavior};
 
 use crate::dlna::xml::{
     DEVICE_MEDIA_RENDERER, SERVICE_AV_TRANSPORT, SERVICE_CONNECTION_MANAGER,
@@ -24,6 +24,9 @@ pub const SSDP_PORT: u16 = 1900;
 
 /// Default `CACHE-CONTROL: max-age` advertised in SSDP packets (seconds).
 pub const DEFAULT_CACHE_MAX_AGE_SECS: u32 = 1800;
+
+/// Delay between the first and second startup `NOTIFY ssdp:alive` bursts.
+const STARTUP_SECOND_BURST_DELAY: Duration = Duration::from_millis(100);
 
 /// Maximum concurrent delayed `M-SEARCH` reply tasks to bound memory under floods.
 const MAX_INFLIGHT_MSEARCH_REPLIES: usize = 32;
@@ -63,8 +66,8 @@ impl Default for SsdpConfig {
             bind_addr: None,
             notify_target: None,
             max_age_secs: DEFAULT_CACHE_MAX_AGE_SECS,
-            notify_interval: Duration::from_secs(600),
-            max_jitter_ms: 1_000,
+            notify_interval: Duration::from_secs(60),
+            max_jitter_ms: 250,
         }
     }
 }
@@ -238,6 +241,8 @@ LOCATION: {location}\r\n\
 SERVER: {SSDP_SERVER_HEADER}\r\n\
 ST: {st}\r\n\
 USN: {usn}\r\n\
+BOOTID.UPNP.ORG: 1\r\n\
+CONFIGID.UPNP.ORG: 1\r\n\
 \r\n",
         st = target.target,
         usn = target.usn,
@@ -261,6 +266,8 @@ NT: {nt}\r\n\
 NTS: ssdp:alive\r\n\
 SERVER: {SSDP_SERVER_HEADER}\r\n\
 USN: {usn}\r\n\
+BOOTID.UPNP.ORG: 1\r\n\
+CONFIGID.UPNP.ORG: 1\r\n\
 \r\n",
         nt = target.target,
         usn = target.usn,
@@ -276,6 +283,8 @@ HOST: {host}\r\n\
 NT: {nt}\r\n\
 NTS: ssdp:byebye\r\n\
 USN: {usn}\r\n\
+BOOTID.UPNP.ORG: 1\r\n\
+CONFIGID.UPNP.ORG: 1\r\n\
 \r\n",
         nt = target.target,
         usn = target.usn,
@@ -376,7 +385,8 @@ pub(crate) async fn run_ssdp_loop(
     let notify_dest = cfg.notify_target.unwrap_or(cfg.multicast_addr);
     let reply_permits = Arc::new(Semaphore::new(MAX_INFLIGHT_MSEARCH_REPLIES));
 
-    // Initial ssdp:alive announcement.
+    // Initial ssdp:alive announcement burst #1; schedule burst #2 (100 ms later) inside select!
+    // so incoming M-SEARCH requests and cancellation remain immediately responsive.
     send_notify_burst(
         &socket,
         notify_dest,
@@ -387,6 +397,10 @@ pub(crate) async fn run_ssdp_loop(
         true,
     )
     .await;
+
+    let second_burst = sleep(STARTUP_SECOND_BURST_DELAY);
+    tokio::pin!(second_burst);
+    let mut second_burst_pending = true;
 
     let refresh_period = cfg
         .notify_interval
@@ -413,6 +427,18 @@ pub(crate) async fn run_ssdp_loop(
                     ),
                 ).await;
                 break;
+            }
+            () = &mut second_burst, if second_burst_pending => {
+                second_burst_pending = false;
+                send_notify_burst(
+                    &socket,
+                    notify_dest,
+                    cfg.multicast_addr,
+                    &location,
+                    cfg.max_age_secs,
+                    &targets,
+                    true,
+                ).await;
             }
             _ = refresh.tick() => {
                 send_notify_burst(

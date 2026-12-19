@@ -440,6 +440,12 @@ fn xml_escaping_xxe_rejection_oversized_soap_and_didl_extraction() {
     });
     assert!(desc.contains("<friendlyName>Living &lt;Room&gt; &amp; &quot;Den&quot;</friendlyName>"));
     assert!(desc.contains("urn:schemas-upnp-org:device:MediaRenderer:1"));
+    assert!(desc.contains(
+        "<dlna:X_DLNADOC xmlns:dlna=\"urn:schemas-dlna-org:device-1-0\">DMR-1.50</dlna:X_DLNADOC>"
+    ));
+    assert!(desc.contains(
+        "<dlna:X_DLNACAP xmlns:dlna=\"urn:schemas-dlna-org:device-1-0\">,</dlna:X_DLNACAP>"
+    ));
     assert!(desc.contains("urn:schemas-upnp-org:service:AVTransport:1"));
     assert!(desc.contains("urn:schemas-upnp-org:service:RenderingControl:1"));
     assert!(desc.contains("urn:schemas-upnp-org:service:ConnectionManager:1"));
@@ -491,6 +497,12 @@ fn xml_escaping_xxe_rejection_oversized_soap_and_didl_extraction() {
 
 #[tokio::test]
 async fn ssdp_msearch_matching_and_loopback_notify_alive_byebye() {
+    // Verify UPnP 1.1 / Android interoperability defaults.
+    let defaults = SsdpConfig::default();
+    assert_eq!(defaults.max_age_secs, 1800);
+    assert_eq!(defaults.notify_interval, Duration::from_secs(60));
+    assert_eq!(defaults.max_jitter_ms, 250);
+
     // Production multicast mode MUST refuse loopback advertise IP.
     assert!(resolve_advertise_ip(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), false).is_err());
     assert!(resolve_advertise_ip(Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)), true).is_err());
@@ -525,25 +537,29 @@ async fn ssdp_msearch_matching_and_loopback_notify_alive_byebye() {
     assert_eq!(handle.location_url(), Some(expected_loc.as_str()));
     let ssdp_addr = handle.ssdp_addr().expect("SSDP socket bound");
 
-    // 1) Collect all 6 startup NOTIFY ssdp:alive packets.
+    // 1) Collect both startup NOTIFY ssdp:alive bursts (2 x 6 = 12 datagrams).
     let mut alive_pkts = Vec::new();
     let mut buf = [0u8; 2048];
-    for _ in 0..6 {
+    for _ in 0..12 {
         let (n, _) = timeout(Duration::from_secs(2), observer.recv_from(&mut buf))
             .await
             .expect("expected ssdp:alive datagram")
             .unwrap();
         alive_pkts.push(String::from_utf8_lossy(&buf[..n]).into_owned());
     }
-    assert!(
+    assert!(alive_pkts.iter().all(|p| {
+        p.contains("NTS: ssdp:alive")
+            && p.contains(&format!("LOCATION: {expected_loc}"))
+            && p.contains("BOOTID.UPNP.ORG: 1\r\n")
+            && p.contains("CONFIGID.UPNP.ORG: 1\r\n")
+    }));
+    assert_eq!(
         alive_pkts
             .iter()
-            .all(|p| p.contains("NTS: ssdp:alive")
-                && p.contains(&format!("LOCATION: {expected_loc}")))
+            .filter(|p| p.contains("NT: urn:schemas-upnp-org:device:MediaRenderer:1"))
+            .count(),
+        2
     );
-    assert!(alive_pkts
-        .iter()
-        .any(|p| p.contains("NT: urn:schemas-upnp-org:device:MediaRenderer:1")));
 
     // 2) Send M-SEARCH for MediaRenderer:1 from a separate unicast client.
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -562,6 +578,8 @@ ST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n";
     assert!(reply.starts_with("HTTP/1.1 200 OK"));
     assert!(reply.contains(&format!("LOCATION: {expected_loc}")));
     assert!(reply.contains("ST: urn:schemas-upnp-org:device:MediaRenderer:1"));
+    assert!(reply.contains("BOOTID.UPNP.ORG: 1\r\n"));
+    assert!(reply.contains("CONFIGID.UPNP.ORG: 1\r\n"));
     assert!(reply.contains(handle.udn()));
 
     // 3) Cancel -> receive NOTIFY ssdp:byebye cleanly.
@@ -574,7 +592,11 @@ ST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n";
             .unwrap();
         byebye_pkts.push(String::from_utf8_lossy(&buf[..n]).into_owned());
     }
-    assert!(byebye_pkts.iter().all(|p| p.contains("NTS: ssdp:byebye")));
+    assert!(byebye_pkts.iter().all(|p| {
+        p.contains("NTS: ssdp:byebye")
+            && p.contains("BOOTID.UPNP.ORG: 1\r\n")
+            && p.contains("CONFIGID.UPNP.ORG: 1\r\n")
+    }));
 
     timeout(Duration::from_secs(2), handle.wait())
         .await
