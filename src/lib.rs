@@ -9,6 +9,9 @@
 //!   2D Kalman clock synchronization, `player@v1`/`metadata@v1`/`artwork@v1`/`controller@v1`).
 //! - Feature `sendspin-mdns` enables pure-Rust mDNS discovery & advertisement via `mdns-sd`.
 //! - Feature `ma-control` enables the lightweight Music Assistant `2.11.1+` WS/HTTP control client.
+//! - Feature `dlna` enables the clean-room UPnP / DLNA Digital Media Renderer (DMR) receiver
+//!   (SSDP discovery, SOAP `AVTransport`/`RenderingControl`/`ConnectionManager`, GENA eventing,
+//!   and SSRF-guarded `symphonia` HTTP audio streaming).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -26,6 +29,9 @@ pub mod sendspin;
 
 #[cfg(feature = "ma-control")]
 pub mod ma_control;
+
+#[cfg(feature = "dlna")]
+pub mod dlna;
 
 pub use cancel::CastCancelToken;
 pub use clock::{MonotonicClock, StdMonotonicClock};

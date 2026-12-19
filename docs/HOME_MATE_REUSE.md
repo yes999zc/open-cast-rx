@@ -221,3 +221,39 @@ pub async fn spawn_sendspin_receiver(
     Ok((adapter, handle))
 }
 ```
+
+## 3. Mounting `DlnaRenderer` with Zero Extra Adapter Types (`features = ["dlna"]`)
+
+Both Vesta and Home Mate mount the Phase 2 clean-room DLNA DMR receiver (`open_cast_rx::dlna::{DlnaRenderer, DlnaRendererConfig}`) onto the **exact same** `CastSink` + `CastStateFeedback` pair used by Sendspin — zero extra adapter traits or glue types are required:
+
+- Enable `features = ["dlna"]` (or `features = ["sendspin", "dlna"]`) in `Cargo.toml`. Default features remain `default = []`.
+- Decoded `MP3` / `FLAC` / `WAV` / `PCM` / `OGG` / `Vorbis` / `M4A` / `AAC` / `audio/L16` audio flows directly into `CastSink::push_audio` as 40 ms `pcm_s16le` packets (`CastProtocolKind::Dlna`), with `on_session_connected` / `on_session_disconnected` fired cleanly on playback start, stop, natural EOF, host `Retreat` preemption, or `CastCancelToken` shutdown.
+- Physical volume/mute updates via `CastStateFeedback::report_volume` and `HostLifecycleEvent::LocalStopped { reason: StopReason::Retreat, .. }` propagate directly to `RenderingControl` / `AVTransport` and emit coalesced GENA `LastChange` notifications without fighting local human controls.
+- `DlnaRendererConfig::new(...)` enforces strict SSRF defaults (`PublicOrLan`, `http`/`https` only, blocking cloud IMDS, link-local, loopback, self-listen-port, non-audio MIME/HTML/JSON/HLS, and `> 3` redirect hops with a monotonic `PublicOnly` latch).
+
+```rust
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::Arc;
+use tokio::sync::mpsc;
+
+use open_cast_rx::dlna::{DlnaRenderer, DlnaRendererConfig};
+use open_cast_rx::{CastCancelToken, CastError, CastStateFeedback};
+
+/// Mount `DlnaRenderer` on the exact same `SlimMonoCastAdapter` + `CastStateFeedback` pair.
+pub async fn spawn_dlna_receiver(
+    audio_tx: mpsc::Sender<MonoAudioFrame>,
+    cancel: CastCancelToken,
+) -> Result<(Arc<SlimMonoCastAdapter>, open_cast_rx::dlna::DlnaRendererHandle), CastError> {
+    let (feedback_tx, feedback_rx) = CastStateFeedback::channel(50, false, 0, 32);
+    let adapter = Arc::new(SlimMonoCastAdapter::new(audio_tx, feedback_tx, 85, 50, false));
+
+    let mut cfg = DlnaRendererConfig::new("Bedroom Speaker");
+    // Persist `cfg.udn` across reboots so DLNA controllers recognize the same renderer.
+    cfg.http_bind_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 49152));
+    // Optional: set explicit LAN advertise IP (RFC 5737 example below); omit to auto-detect.
+    cfg.advertise_ip = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42)));
+
+    let handle = DlnaRenderer::start(cfg, Arc::clone(&adapter), feedback_rx, cancel).await?;
+    Ok((adapter, handle))
+}
+```
