@@ -138,6 +138,7 @@ fn effective_hop_guard(base_guard: &UrlGuard, listen_port: u16, public_latch: bo
         UrlGuard::new(UrlPolicy::PublicOnly)
             .with_schemes(&["http", "https"])
             .with_block_loopback(true)
+            .with_self_ips(base_guard.blocked_self_ips())
     } else {
         base_guard.clone()
     };

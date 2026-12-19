@@ -396,10 +396,27 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpRe
     let is_chunked = headers
         .iter()
         .any(|(k, v)| k == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked"));
-    let content_len = headers
-        .iter()
-        .find(|(k, _)| k == "content-length")
-        .map(|(_, v)| v.parse::<usize>());
+    let mut content_len: Option<usize> = None;
+    for (k, v) in &headers {
+        if k == "content-length" {
+            for part in v.split(',') {
+                let parsed = part.trim().parse::<usize>().map_err(|_| {
+                    HttpResponse::text(400, "Bad Request", "invalid Content-Length")
+                })?;
+                if let Some(prev) = content_len {
+                    if prev != parsed {
+                        return Err(HttpResponse::text(
+                            400,
+                            "Bad Request",
+                            "conflicting duplicate Content-Length",
+                        ));
+                    }
+                } else {
+                    content_len = Some(parsed);
+                }
+            }
+        }
+    }
 
     if is_chunked && content_len.is_some() {
         return Err(HttpResponse::text(
@@ -412,9 +429,7 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpRe
     let mut leftover = buf.split_off(header_end + 4);
     let body = if is_chunked {
         read_chunked_body(stream, &mut leftover).await?
-    } else if let Some(len_res) = content_len {
-        let len = len_res
-            .map_err(|_| HttpResponse::text(400, "Bad Request", "invalid Content-Length"))?;
+    } else if let Some(len) = content_len {
         if len > MAX_SOAP_BODY_BYTES {
             return Err(HttpResponse::text(
                 413,

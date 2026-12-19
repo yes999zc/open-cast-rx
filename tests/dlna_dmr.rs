@@ -291,12 +291,14 @@ async fn spawn_fixture_http_server(
 ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let flaky_hits = Arc::new(AtomicU32::new(0));
     let handle = tokio::spawn(async move {
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
                 break;
             };
             let wav = Arc::clone(&wav_bytes);
+            let flaky_counter = Arc::clone(&flaky_hits);
             tokio::spawn(async move {
                 let mut req_buf = [0u8; 2048];
                 let Ok(n) = stream.read(&mut req_buf).await else {
@@ -313,13 +315,38 @@ async fn spawn_fixture_http_server(
                     .unwrap_or("/");
 
                 match path {
-                    "/track.wav" => {
+                    "/track.wav" | "/next.wav" => {
                         let hdr = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                             wav.len()
                         );
                         let _ = stream.write_all(hdr.as_bytes()).await;
                         let _ = stream.write_all(&wav).await;
+                    }
+                    "/flaky-seek.wav" => {
+                        let hit = flaky_counter.fetch_add(1, Ordering::AcqRel);
+                        if hit == 0 {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                wav.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes()).await;
+                            let _ = stream.write_all(&wav).await;
+                        } else {
+                            let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                    }
+                    "/truncated.wav" => {
+                        let declared_len = wav.len().max(65_536);
+                        let partial_len = wav.len().min(4_096);
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {declared_len}\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(hdr.as_bytes()).await;
+                        let _ = stream.write_all(&wav[..partial_len]).await;
+                        // Abruptly close socket mid-body to trigger HTTP read error.
+                        return;
                     }
                     "/live.wav" => {
                         // Unseekable chunked stream (no Content-Length, no Accept-Ranges).
@@ -1513,4 +1540,426 @@ async fn natural_eof_cancel_while_playing_host_volume_and_chunked_soap() {
     // Already disconnected on EOF -> shutdown must not double-fire.
     assert_eq!(sink.disconnected_count.load(Ordering::Acquire), 1);
     media_task.abort();
+}
+
+// ---------------------------------------------------------------------------
+// 8. P1-1 regressions: failed Seek re-open and track-switch Play failure
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn failed_seek_reopen_and_track_switch_play_fire_disconnect_once() {
+    let wav = Arc::new(build_test_wav(48_000, 2, 2_000));
+    let (_fb_tx, fb_rx) = CastStateFeedback::channel(50, false, 0, 16);
+    let sink = Arc::new(MockDlnaSink::new(100, 50, true));
+    let cancel = CastCancelToken::new();
+
+    let mut cfg = DlnaRendererConfig::new("P1 Disconnect Regression DMR");
+    cfg.http_bind_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+    cfg.enable_ssdp = false;
+    cfg.media_url_guard = UrlGuard::new(UrlPolicy::PublicOrLan)
+        .with_schemes(&["http", "https"])
+        .with_block_loopback(false);
+
+    let handle = DlnaRenderer::start(
+        cfg,
+        Arc::clone(&sink) as Arc<dyn CastSink>,
+        fb_rx,
+        cancel.clone(),
+    )
+    .await
+    .unwrap();
+    let dlna_addr = handle.http_addr();
+    let (media_addr, media_task) = spawn_fixture_http_server(wav, dlna_addr.port()).await;
+    let client = reqwest::Client::new();
+
+    // (a) Failed Seek re-open clears session_connected and fires on_session_disconnected once.
+    let flaky_uri = format!("http://{media_addr}/flaky-seek.wav");
+    let (st, _) = send_soap(
+        &client,
+        dlna_addr,
+        "/ctl/avtransport",
+        "urn:schemas-upnp-org:service:AVTransport:1",
+        "SetAVTransportURI",
+        &[
+            ("InstanceID", "0"),
+            ("CurrentURI", &flaky_uri),
+            ("CurrentURIMetaData", ""),
+        ],
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (st, _) = send_soap(
+        &client,
+        dlna_addr,
+        "/ctl/avtransport",
+        "urn:schemas-upnp-org:service:AVTransport:1",
+        "Play",
+        &[("InstanceID", "0"), ("Speed", "1")],
+    )
+    .await;
+    assert_eq!(st, 200);
+    sink.wait_for_packets(2).await;
+    assert_eq!(sink.connected_count.load(Ordering::Acquire), 1);
+    assert_eq!(sink.disconnected_count.load(Ordering::Acquire), 0);
+
+    let (st, fault) = send_soap(
+        &client,
+        dlna_addr,
+        "/ctl/avtransport",
+        "urn:schemas-upnp-org:service:AVTransport:1",
+        "Seek",
+        &[
+            ("InstanceID", "0"),
+            ("Unit", "REL_TIME"),
+            ("Target", "0:00:01"),
+        ],
+    )
+    .await;
+    assert_eq!(st, 500);
+    assert!(fault.contains("<errorCode>716</errorCode>"));
+    assert_eq!(sink.disconnected_count.load(Ordering::Acquire), 1);
+    assert_eq!(
+        sink.last_disconnect_reason.lock().unwrap().as_deref(),
+        Some("open_failed")
+    );
+    let (_, info) = send_soap(
+        &client,
+        dlna_addr,
+        "/ctl/avtransport",
+        "urn:schemas-upnp-org:service:AVTransport:1",
+        "GetTransportInfo",
+        &[("InstanceID", "0")],
+    )
+    .await;
+    assert!(info.contains("<CurrentTransportState>STOPPED</CurrentTransportState>"));
+    assert!(info.contains("<CurrentTransportStatus>ERROR_OCCURRED</CurrentTransportStatus>"));
+
+    // (b) Active playback -> SetAVTransportURI(bad_track) -> Play fails -> disconnects once.
+    let good_uri = format!("http://{media_addr}/track.wav");
+    let (st, _) = send_soap(
+        &client,
+        dlna_addr,
+        "/ctl/avtransport",
+        "urn:schemas-upnp-org:service:AVTransport:1",
+        "SetAVTransportURI",
+        &[
+            ("InstanceID", "0"),
+            ("CurrentURI", &good_uri),
+            ("CurrentURIMetaData", ""),
+        ],
+    )
+    .await;
+    assert_eq!(st, 200);
+    let before_pkts = sink.packet_count();
+    let (st, _) = send_soap(
+        &client,
+        dlna_addr,
+        "/ctl/avtransport",
+        "urn:schemas-upnp-org:service:AVTransport:1",
+        "Play",
+        &[("InstanceID", "0"), ("Speed", "1")],
+    )
+    .await;
+    assert_eq!(st, 200);
+    sink.wait_for_packets(before_pkts + 1).await;
+    assert_eq!(sink.connected_count.load(Ordering::Acquire), 2);
+    assert_eq!(sink.disconnected_count.load(Ordering::Acquire), 1);
+
+    let bad_uri = format!("http://{media_addr}/missing");
+    let (st, _) = send_soap(
+        &client,
+        dlna_addr,
+        "/ctl/avtransport",
+        "urn:schemas-upnp-org:service:AVTransport:1",
+        "SetAVTransportURI",
+        &[
+            ("InstanceID", "0"),
+            ("CurrentURI", &bad_uri),
+            ("CurrentURIMetaData", ""),
+        ],
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (st, fault) = send_soap(
+        &client,
+        dlna_addr,
+        "/ctl/avtransport",
+        "urn:schemas-upnp-org:service:AVTransport:1",
+        "Play",
+        &[("InstanceID", "0"), ("Speed", "1")],
+    )
+    .await;
+    assert_eq!(st, 500);
+    assert!(fault.contains("<errorCode>716</errorCode>"));
+    assert_eq!(sink.disconnected_count.load(Ordering::Acquire), 2);
+    assert_eq!(
+        sink.last_disconnect_reason.lock().unwrap().as_deref(),
+        Some("open_failed")
+    );
+
+    cancel.cancel();
+    handle.wait().await.unwrap();
+    assert_eq!(sink.disconnected_count.load(Ordering::Acquire), 2);
+    media_task.abort();
+}
+
+// ---------------------------------------------------------------------------
+// 9. P2 hardenings: mid-playback cancel, truncated stream error, NextURI meta,
+//    duplicate Content-Length, trailing XML, self-IP port, SSDP loopback guard
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn p2_mid_playback_cancel_truncated_stream_next_uri_meta_and_protocol_hardenings() {
+    // P2-5: Trailing non-whitespace XML rejected.
+    let trailing_xml = r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:Stop xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><InstanceID>0</InstanceID></u:Stop></s:Body></s:Envelope><junk/>"#;
+    assert_eq!(
+        parse_soap_request(None, trailing_xml.as_bytes())
+            .unwrap_err()
+            .code,
+        402
+    );
+
+    // P2-1: Self advertise/LAN IP blocked on self-listen-port even under PublicOnly latch.
+    let self_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42));
+    let guard_with_self = UrlGuard::new(UrlPolicy::PublicOrLan)
+        .with_schemes(&["http", "https"])
+        .with_self_ip(self_ip)
+        .block_self_port(49152);
+    let mut latch = true;
+    assert!(validate_redirect_hop(
+        &Url::parse("http://203.0.113.42:49152/description.xml").unwrap(),
+        &guard_with_self,
+        49152,
+        &mut latch,
+    )
+    .await
+    .is_err());
+
+    // P2-3: SSDP refuses loopback advertise_ip when bind_addr is 0.0.0.0:0 (non-loopback).
+    {
+        let (_fb_tx, fb_rx) = CastStateFeedback::channel(50, false, 0, 8);
+        let sink = Arc::new(MockDlnaSink::new(100, 50, false));
+        let mut bad_ssdp = DlnaRendererConfig::new("Bad SSDP Config");
+        bad_ssdp.http_bind_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+        bad_ssdp.enable_ssdp = true;
+        bad_ssdp.advertise_ip = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        bad_ssdp.ssdp.bind_addr = Some(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)));
+        assert!(
+            DlnaRenderer::start(bad_ssdp, sink, fb_rx, CastCancelToken::new())
+                .await
+                .is_err()
+        );
+    }
+
+    // P2-6: Mid-playback cancel.cancel() while actively streaming fires disconnect("cancelled") once.
+    {
+        let long_wav = Arc::new(build_test_wav(48_000, 2, 2_000));
+        let (_fb_tx, fb_rx) = CastStateFeedback::channel(50, false, 0, 16);
+        let sink = Arc::new(MockDlnaSink::new(100, 50, true));
+        let cancel = CastCancelToken::new();
+
+        let mut cfg = DlnaRendererConfig::new("Mid-Playback Cancel DMR");
+        cfg.http_bind_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+        cfg.enable_ssdp = false;
+        cfg.media_url_guard = UrlGuard::new(UrlPolicy::PublicOrLan)
+            .with_schemes(&["http", "https"])
+            .with_block_loopback(false);
+
+        let handle = DlnaRenderer::start(
+            cfg,
+            Arc::clone(&sink) as Arc<dyn CastSink>,
+            fb_rx,
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+        let dlna_addr = handle.http_addr();
+        let (media_addr, media_task) = spawn_fixture_http_server(long_wav, dlna_addr.port()).await;
+        let client = reqwest::Client::new();
+
+        // P2-5: Duplicate conflicting Content-Length returns 400 Bad Request.
+        {
+            let mut s = tokio::net::TcpStream::connect(dlna_addr).await.unwrap();
+            let raw_req = format!(
+                "POST /ctl/avtransport HTTP/1.1\r\nHost: {dlna_addr}\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello"
+            );
+            s.write_all(raw_req.as_bytes()).await.unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).await.unwrap();
+            assert!(resp.starts_with("HTTP/1.1 400 "), "got: {resp}");
+        }
+
+        let uri = format!("http://{media_addr}/track.wav");
+        send_soap(
+            &client,
+            dlna_addr,
+            "/ctl/avtransport",
+            "urn:schemas-upnp-org:service:AVTransport:1",
+            "SetAVTransportURI",
+            &[
+                ("InstanceID", "0"),
+                ("CurrentURI", &uri),
+                ("CurrentURIMetaData", ""),
+            ],
+        )
+        .await;
+        send_soap(
+            &client,
+            dlna_addr,
+            "/ctl/avtransport",
+            "urn:schemas-upnp-org:service:AVTransport:1",
+            "Play",
+            &[("InstanceID", "0"), ("Speed", "1")],
+        )
+        .await;
+        // Wait until actively streaming & backpressured (NOT EOF!).
+        sink.wait_for_packets(4).await;
+        assert_eq!(sink.connected_count.load(Ordering::Acquire), 1);
+        assert_eq!(sink.disconnected_count.load(Ordering::Acquire), 0);
+
+        cancel.cancel();
+        timeout(Duration::from_secs(2), handle.wait())
+            .await
+            .expect("mid-playback cancel completed promptly")
+            .unwrap();
+        assert_eq!(sink.connected_count.load(Ordering::Acquire), 1);
+        assert_eq!(sink.disconnected_count.load(Ordering::Acquire), 1);
+        assert_eq!(
+            sink.last_disconnect_reason.lock().unwrap().as_deref(),
+            Some("cancelled")
+        );
+        media_task.abort();
+    }
+
+    // P2-2 & P2-5: Truncated HTTP stream fails (does NOT advance NextURI); clean EOF DOES advance
+    // NextURI and emits CastSink::on_metadata for Track Two.
+    {
+        let short_wav = Arc::new(build_test_wav(48_000, 2, 160));
+        let (_fb_tx, fb_rx) = CastStateFeedback::channel(50, false, 0, 16);
+        let sink = Arc::new(MockDlnaSink::new(100, 50, false));
+        let cancel = CastCancelToken::new();
+
+        let mut cfg = DlnaRendererConfig::new("NextURI & Truncated DMR");
+        cfg.http_bind_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+        cfg.enable_ssdp = false;
+        cfg.media_url_guard = UrlGuard::new(UrlPolicy::PublicOrLan)
+            .with_schemes(&["http", "https"])
+            .with_block_loopback(false);
+
+        let handle = DlnaRenderer::start(
+            cfg,
+            Arc::clone(&sink) as Arc<dyn CastSink>,
+            fb_rx,
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+        let dlna_addr = handle.http_addr();
+        let (media_addr, media_task) = spawn_fixture_http_server(short_wav, dlna_addr.port()).await;
+        let client = reqwest::Client::new();
+
+        let trunc_uri = format!("http://{media_addr}/truncated.wav");
+        let next_uri = format!("http://{media_addr}/next.wav");
+        let next_didl = "<DIDL-Lite xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><item><dc:title>Track Two</dc:title></item></DIDL-Lite>";
+
+        send_soap(
+            &client,
+            dlna_addr,
+            "/ctl/avtransport",
+            "urn:schemas-upnp-org:service:AVTransport:1",
+            "SetAVTransportURI",
+            &[
+                ("InstanceID", "0"),
+                ("CurrentURI", &trunc_uri),
+                ("CurrentURIMetaData", ""),
+            ],
+        )
+        .await;
+        send_soap(
+            &client,
+            dlna_addr,
+            "/ctl/avtransport",
+            "urn:schemas-upnp-org:service:AVTransport:1",
+            "SetNextAVTransportURI",
+            &[
+                ("InstanceID", "0"),
+                ("NextURI", &next_uri),
+                ("NextURIMetaData", next_didl),
+            ],
+        )
+        .await;
+        send_soap(
+            &client,
+            dlna_addr,
+            "/ctl/avtransport",
+            "urn:schemas-upnp-org:service:AVTransport:1",
+            "Play",
+            &[("InstanceID", "0"), ("Speed", "1")],
+        )
+        .await;
+
+        sink.wait_for_disconnect(1).await;
+        assert_eq!(
+            sink.last_disconnect_reason.lock().unwrap().as_deref(),
+            Some("playback_error"),
+            "mid-stream HTTP truncation MUST report playback_error, not silent EOF"
+        );
+        let (_, media_info) = send_soap(
+            &client,
+            dlna_addr,
+            "/ctl/avtransport",
+            "urn:schemas-upnp-org:service:AVTransport:1",
+            "GetMediaInfo",
+            &[("InstanceID", "0")],
+        )
+        .await;
+        assert!(
+            media_info.contains(&format!("<NextURI>{next_uri}</NextURI>")),
+            "NextURI MUST NOT advance after a mid-stream read error"
+        );
+
+        // Now play clean short track with NextURI -> auto-advances and calls on_metadata("Track Two").
+        let track1_uri = format!("http://{media_addr}/track.wav");
+        send_soap(
+            &client,
+            dlna_addr,
+            "/ctl/avtransport",
+            "urn:schemas-upnp-org:service:AVTransport:1",
+            "SetAVTransportURI",
+            &[
+                ("InstanceID", "0"),
+                ("CurrentURI", &track1_uri),
+                ("CurrentURIMetaData", ""),
+            ],
+        )
+        .await;
+        send_soap(
+            &client,
+            dlna_addr,
+            "/ctl/avtransport",
+            "urn:schemas-upnp-org:service:AVTransport:1",
+            "Play",
+            &[("InstanceID", "0"), ("Speed", "1")],
+        )
+        .await;
+
+        sink.wait_for_disconnect(2).await;
+        assert_eq!(
+            sink.last_disconnect_reason.lock().unwrap().as_deref(),
+            Some("end_of_stream")
+        );
+        {
+            let metas = sink.received_metadata.lock().unwrap();
+            assert!(
+                metas
+                    .iter()
+                    .any(|m| m.title.as_deref() == Some("Track Two")),
+                "NextURI auto-advance MUST emit CastSink::on_metadata for Track Two"
+            );
+        }
+
+        cancel.cancel();
+        handle.wait().await.unwrap();
+        media_task.abort();
+    }
 }

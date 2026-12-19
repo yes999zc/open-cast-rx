@@ -466,12 +466,20 @@ impl DlnaTransport {
         {
             Ok(s) => s,
             Err(err) => {
-                {
+                let need_disconnect = {
                     let mut g = self.inner.lock().await;
                     if g.play_gen == expected_gen {
                         g.state = TransportState::Stopped;
                         g.status = "ERROR_OCCURRED";
+                        std::mem::replace(&mut g.session_connected, false)
+                    } else {
+                        false
                     }
+                };
+                if need_disconnect {
+                    self.sink
+                        .on_session_disconnected(CastProtocolKind::Dlna, "open_failed")
+                        .await;
                 }
                 self.publish_avtransport_change().await;
                 return Err(map_open_error_to_soap_fault(err));
@@ -488,21 +496,36 @@ impl DlnaTransport {
         let stream_cancel = CastCancelToken::new();
         let (pause_tx, pause_rx) = watch::channel(false);
 
-        let (stream_id, need_connect) = {
+        let (stream_id, need_connect, superseded_disconnect) = {
             let mut g = self.inner.lock().await;
             if g.play_gen != expected_gen {
-                return Err(SoapFault::transition_not_available("play superseded"));
+                let no_replacement = g.active.is_none() && g.state != TransportState::Transitioning;
+                let disc = if no_replacement {
+                    std::mem::replace(&mut g.session_connected, false)
+                } else {
+                    false
+                };
+                (0, false, Some(disc))
+            } else {
+                let sid = g.next_stream_id;
+                g.next_stream_id = g.next_stream_id.saturating_add(1);
+                let need_connect = !g.session_connected;
+                g.session_connected = true;
+                g.state = TransportState::Playing;
+                g.status = "OK";
+                g.last_seekable = seekable;
+                g.last_position_ms = start_offset_ms;
+                (sid, need_connect, None)
             }
-            let sid = g.next_stream_id;
-            g.next_stream_id = g.next_stream_id.saturating_add(1);
-            let need_connect = !g.session_connected;
-            g.session_connected = true;
-            g.state = TransportState::Playing;
-            g.status = "OK";
-            g.last_seekable = seekable;
-            g.last_position_ms = start_offset_ms;
-            (sid, need_connect)
         };
+        if let Some(need_disconnect) = superseded_disconnect {
+            if need_disconnect {
+                self.sink
+                    .on_session_disconnected(CastProtocolKind::Dlna, "superseded")
+                    .await;
+            }
+            return Err(SoapFault::transition_not_available("play superseded"));
+        }
 
         if need_connect {
             self.sink
@@ -530,7 +553,7 @@ impl DlnaTransport {
                 .await;
         });
 
-        let race_cancelled = {
+        let race_abort = {
             let mut g = self.inner.lock().await;
             if g.play_gen == expected_gen {
                 g.active = Some(ActivePlayback {
@@ -540,13 +563,25 @@ impl DlnaTransport {
                     progress,
                     task,
                 });
-                false
+                None
             } else {
                 stream_cancel.cancel();
-                true
+                let no_replacement = g.active.is_none() && g.state != TransportState::Transitioning;
+                let disc = if no_replacement {
+                    std::mem::replace(&mut g.session_connected, false)
+                } else {
+                    false
+                };
+                Some((task, disc))
             }
         };
-        if race_cancelled {
+        if let Some((aborted_task, race_disconnect)) = race_abort {
+            let _ = timeout(STOP_TASK_JOIN_TIMEOUT, aborted_task).await;
+            if race_disconnect {
+                self.sink
+                    .on_session_disconnected(CastProtocolKind::Dlna, "superseded")
+                    .await;
+            }
             return Err(SoapFault::transition_not_available("play superseded"));
         }
 
@@ -644,7 +679,7 @@ impl DlnaTransport {
         outcome: PlaybackOutcome,
     ) -> BoxFuture<'_, ()> {
         Box::pin(async move {
-            let (advance_next, need_disconnect, disc_reason) = {
+            let (advance_meta, need_disconnect, disc_reason) = {
                 let mut g = self.inner.lock().await;
                 if g.play_gen != gen {
                     return;
@@ -657,19 +692,27 @@ impl DlnaTransport {
                     PlaybackOutcome::EndOfStream => {
                         if let Some(next_uri) = g.next_uri.take() {
                             let next_meta = std::mem::take(&mut g.next_uri_metadata);
+                            let mut parsed = parse_didl_lite(&next_meta).unwrap_or_default();
+                            if let Some(ref art_uri) = parsed.album_art_uri {
+                                if self.media_guard.validate(art_uri).is_err() {
+                                    parsed.album_art_uri = None;
+                                }
+                            }
                             g.current_uri = Some(next_uri);
                             g.current_uri_metadata = next_meta;
-                            g.parsed_metadata = parse_didl_lite(&g.current_uri_metadata).ok();
+                            g.last_duration_ms = parsed.duration_ms.unwrap_or(0);
+                            g.last_seekable = parsed.duration_ms.is_some_and(|d| d > 0);
+                            g.parsed_metadata = Some(parsed.clone());
                             g.last_position_ms = 0;
                             g.state = TransportState::Stopped;
                             g.status = "OK";
-                            (true, false, "")
+                            (Some(parsed), false, "")
                         } else {
                             g.state = TransportState::Stopped;
                             g.status = "OK";
                             g.last_position_ms = 0;
                             let disc = std::mem::replace(&mut g.session_connected, false);
-                            (false, disc, "end_of_stream")
+                            (None, disc, "end_of_stream")
                         }
                     }
                     PlaybackOutcome::Cancelled => {
@@ -679,18 +722,29 @@ impl DlnaTransport {
                             TransportState::NoMediaPresent
                         };
                         let disc = std::mem::replace(&mut g.session_connected, false);
-                        (false, disc, "cancelled")
+                        (None, disc, "cancelled")
                     }
                     PlaybackOutcome::Failed(_) => {
                         g.state = TransportState::Stopped;
                         g.status = "ERROR_OCCURRED";
                         let disc = std::mem::replace(&mut g.session_connected, false);
-                        (false, disc, "playback_error")
+                        (None, disc, "playback_error")
                     }
                 }
             };
 
-            if advance_next {
+            if let Some(parsed) = advance_meta {
+                self.sink
+                    .on_metadata(CastMetadata {
+                        title: parsed.title,
+                        artist: parsed.artist,
+                        album: parsed.album,
+                        track_id: None,
+                        duration_ms: parsed.duration_ms,
+                        position_ms: Some(0),
+                        playback_speed_milli: 0,
+                    })
+                    .await;
                 let next_transport = self.clone();
                 tokio::spawn(async move {
                     if next_transport.start_stream_at(0).await.is_err() {

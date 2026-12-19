@@ -509,7 +509,16 @@ async fn deliver_job(hub: &GenaHub, client: &reqwest::Client, method: &Method, j
         .body(job.xml);
 
     let ok = match timeout(GENA_NOTIFY_TIMEOUT, req.send()).await {
-        Ok(Ok(resp)) => resp.status().is_success(),
+        Ok(Ok(resp)) => {
+            let remote_ok = match resp.remote_addr() {
+                Some(remote) => hub
+                    .url_guard
+                    .validate_ip(remote.ip(), Some(remote.port()))
+                    .is_ok(),
+                None => true,
+            };
+            remote_ok && resp.status().is_success()
+        }
         _ => false,
     };
     if !ok {

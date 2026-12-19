@@ -186,19 +186,47 @@ impl DlnaRenderer {
         let http_addr = listener.local_addr()?;
         let listen_port = http_addr.port();
 
-        let (ssdp_setup, ssdp_addr, location_url) = if config.enable_ssdp {
-            let allow_loopback = config.ssdp.bind_addr.is_some();
+        let (ssdp_setup, ssdp_addr, location_url, resolved_adv_ip) = if config.enable_ssdp {
+            let allow_loopback = config
+                .ssdp
+                .bind_addr
+                .is_some_and(|addr| addr.ip().is_loopback());
             let adv_ip = resolve_advertise_ip(config.advertise_ip, allow_loopback)?;
             let sock = bind_ssdp_socket(&config.ssdp, adv_ip)?;
             let bound = sock.local_addr()?;
             let loc = format_location_url(adv_ip, listen_port);
-            (Some((Arc::new(sock), loc.clone())), Some(bound), Some(loc))
+            (
+                Some((Arc::new(sock), loc.clone())),
+                Some(bound),
+                Some(loc),
+                Some(adv_ip),
+            )
         } else {
-            (None, None, None)
+            (None, None, None, None)
         };
 
+        let mut self_ips = Vec::new();
+        if !http_addr.ip().is_unspecified() {
+            self_ips.push(http_addr.ip());
+        }
+        if let Some(ip) = config.advertise_ip {
+            if !ip.is_unspecified() {
+                self_ips.push(ip);
+            }
+        }
+        if let Some(ip) = resolved_adv_ip {
+            if !ip.is_unspecified() {
+                self_ips.push(ip);
+            }
+        } else if let Ok(ip) = resolve_advertise_ip(None, false) {
+            self_ips.push(ip);
+        }
+
         let (initial_vol, initial_muted) = feedback_rx.current_volume();
-        let gena_guard = config.gena_url_guard.block_self_port(listen_port);
+        let gena_guard = config
+            .gena_url_guard
+            .with_self_ips(&self_ips)
+            .block_self_port(listen_port);
         let (gena, gena_task) = GenaHub::spawn(
             gena_guard,
             DlnaTransport::initial_avtransport_xml(),
@@ -208,7 +236,10 @@ impl DlnaRenderer {
             cancel.clone(),
         )?;
 
-        let media_guard = config.media_url_guard.block_self_port(listen_port);
+        let media_guard = config
+            .media_url_guard
+            .with_self_ips(&self_ips)
+            .block_self_port(listen_port);
         let transport = DlnaTransport::new(
             sink,
             gena.clone(),

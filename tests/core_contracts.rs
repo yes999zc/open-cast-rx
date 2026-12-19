@@ -141,6 +141,23 @@ fn url_guard_adversarial_ssrf_blocklist_and_positive_passthrough() {
     assert!(pub_or_lan.validate("ws://[::1]:8928/sendspin").is_err());
     assert!(pub_or_lan.validate("ws://127.0.0.1:8927/sendspin").is_ok());
 
+    // --- Self-port block on configured host LAN/advertise IP (and IPv4-mapped IPv6) ---
+    let self_lan = UrlGuard::new(UrlPolicy::PublicOrLan)
+        .with_self_ip(IpAddr::V4(Ipv4Addr::new(172, 16, 0, 42)))
+        .block_self_port(49152);
+    assert!(self_lan
+        .validate("http://172.16.0.42:49152/description.xml")
+        .is_err());
+    assert!(self_lan
+        .validate("http://[::ffff:172.16.0.42]:49152/description.xml")
+        .is_err());
+    assert!(self_lan
+        .validate("http://172.16.0.42:8080/audio.wav")
+        .is_ok());
+    assert!(self_lan
+        .validate("http://172.16.0.99:49152/audio.wav")
+        .is_ok());
+
     // --- mDNS loopback block (including IPv4-mapped IPv6) ---
     assert!(mdns_guard
         .validate_ip(IpAddr::V4(Ipv4Addr::LOCALHOST), Some(8927))

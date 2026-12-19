@@ -31,6 +31,7 @@ pub struct UrlGuard {
     policy: UrlPolicy,
     allowed_schemes: Vec<String>,
     blocked_self_ports: Vec<u16>,
+    blocked_self_ips: Vec<IpAddr>,
     block_loopback: bool,
 }
 
@@ -47,6 +48,7 @@ impl UrlGuard {
                 "wss".to_owned(),
             ],
             blocked_self_ports: Vec::new(),
+            blocked_self_ips: Vec::new(),
             block_loopback: matches!(policy, UrlPolicy::PublicOnly),
         }
     }
@@ -58,7 +60,7 @@ impl UrlGuard {
         self
     }
 
-    /// Block loopback connections targeting a specific local port (self-loopback defense).
+    /// Block loopback and configured self-IP connections targeting a specific local port.
     #[must_use]
     pub fn block_self_port(mut self, port: u16) -> Self {
         if !self.blocked_self_ports.contains(&port) {
@@ -67,13 +69,42 @@ impl UrlGuard {
         self
     }
 
-    /// Block loopback connections targeting any of the given local ports.
+    /// Block loopback and configured self-IP connections targeting any of the given local ports.
     #[must_use]
     pub fn with_blocked_self_ports(mut self, ports: &[u16]) -> Self {
         for &p in ports {
             self = self.block_self_port(p);
         }
         self
+    }
+
+    /// Register one of this host's own interface/advertise IP addresses so connections targeting
+    /// any [`Self::block_self_port`] on that IP are also rejected (not only loopback).
+    #[must_use]
+    pub fn with_self_ip(mut self, ip: IpAddr) -> Self {
+        let normalized = match ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+            v4 => v4,
+        };
+        if !normalized.is_unspecified() && !self.blocked_self_ips.contains(&normalized) {
+            self.blocked_self_ips.push(normalized);
+        }
+        self
+    }
+
+    /// Register multiple host interface/advertise IP addresses for self-port blocking.
+    #[must_use]
+    pub fn with_self_ips(mut self, ips: &[IpAddr]) -> Self {
+        for &ip in ips {
+            self = self.with_self_ip(ip);
+        }
+        self
+    }
+
+    /// Registered host self-IPs subject to [`Self::block_self_port`] enforcement.
+    #[must_use]
+    pub fn blocked_self_ips(&self) -> &[IpAddr] {
+        &self.blocked_self_ips
     }
 
     /// Explicitly reject all loopback addresses (`127.0.0.0/8`, `::1`, `localhost`), e.g. for
@@ -158,6 +189,7 @@ impl UrlGuard {
         if ip.is_loopback() {
             return self.check_loopback(port, &ip.to_string());
         }
+        self.check_self_ip_port(IpAddr::V4(ip), port)?;
 
         let is_lan = is_ipv4_lan(ip);
         match self.policy {
@@ -197,6 +229,7 @@ impl UrlGuard {
         if ip.is_loopback() {
             return self.check_loopback(port, &ip.to_string());
         }
+        self.check_self_ip_port(IpAddr::V6(ip), port)?;
 
         let is_ula = is_ipv6_ula(ip);
         match self.policy {
@@ -262,6 +295,17 @@ impl UrlGuard {
             if self.blocked_self_ports.contains(&p) {
                 return Err(CastError::InvalidUrl(format!(
                     "self-loopback to port {p} on '{label}' is blocked"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_self_ip_port(&self, ip: IpAddr, port: Option<u16>) -> Result<(), CastError> {
+        if let Some(p) = port {
+            if self.blocked_self_ports.contains(&p) && self.blocked_self_ips.contains(&ip) {
+                return Err(CastError::InvalidUrl(format!(
+                    "self-target to port {p} on '{ip}' is blocked"
                 )));
             }
         }

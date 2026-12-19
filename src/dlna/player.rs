@@ -77,7 +77,7 @@ pub async fn run_playback_stream(
     progress: Arc<PlaybackProgress>,
     cancel: CastCancelToken,
 ) -> PlaybackOutcome {
-    let (byte_tx, byte_rx) = mpsc::channel::<Vec<u8>>(BYTE_CHANNEL_CAPACITY);
+    let (byte_tx, byte_rx) = mpsc::channel::<Result<Vec<u8>, String>>(BYTE_CHANNEL_CAPACITY);
     let (pcm_tx, mut pcm_rx) = mpsc::channel::<DecodedBlock>(PCM_CHANNEL_CAPACITY);
 
     let hint = build_probe_hint(&opened.final_url, opened.content_type.as_deref());
@@ -91,7 +91,7 @@ pub async fn run_playback_stream(
 
     let fetch_cancel = cancel.clone();
     let fetch_task = tokio::spawn(async move {
-        if byte_tx.send(first_chunk).await.is_err() {
+        if byte_tx.send(Ok(first_chunk)).await.is_err() {
             return;
         }
         loop {
@@ -102,7 +102,7 @@ pub async fn run_playback_stream(
                         Ok(Ok(Some(bytes))) if !bytes.is_empty() => {
                             tokio::select! {
                                 () = fetch_cancel.cancelled() => break,
-                                res = byte_tx.send(bytes.to_vec()) => {
+                                res = byte_tx.send(Ok(bytes.to_vec())) => {
                                     if res.is_err() {
                                         break;
                                     }
@@ -110,7 +110,23 @@ pub async fn run_playback_stream(
                             }
                         }
                         Ok(Ok(Some(_))) => {}
-                        _ => break,
+                        Ok(Ok(None)) => break,
+                        Ok(Err(e)) => {
+                            let msg = format!("upstream HTTP stream read error: {e}");
+                            tokio::select! {
+                                () = fetch_cancel.cancelled() => {}
+                                _ = byte_tx.send(Err(msg)) => {}
+                            }
+                            break;
+                        }
+                        Err(_) => {
+                            let msg = "upstream HTTP stream chunk timed out".to_owned();
+                            tokio::select! {
+                                () = fetch_cancel.cancelled() => {}
+                                _ = byte_tx.send(Err(msg)) => {}
+                            }
+                            break;
+                        }
                     }
                 }
             }
@@ -529,7 +545,7 @@ fn parse_l16_content_type(ct: &str) -> Option<(u32, u8)> {
 }
 
 struct ChannelReaderInner {
-    rx: mpsc::Receiver<Vec<u8>>,
+    rx: mpsc::Receiver<Result<Vec<u8>, String>>,
     current: Vec<u8>,
     offset: usize,
     pos: u64,
@@ -541,7 +557,7 @@ struct ChannelMediaSource {
 }
 
 impl ChannelMediaSource {
-    fn new(rx: mpsc::Receiver<Vec<u8>>, byte_len: Option<u64>) -> Self {
+    fn new(rx: mpsc::Receiver<Result<Vec<u8>, String>>, byte_len: Option<u64>) -> Self {
         Self {
             inner: Mutex::new(ChannelReaderInner {
                 rx,
@@ -562,10 +578,11 @@ impl Read for ChannelMediaSource {
             .map_err(|_| io::Error::other("media source lock poisoned"))?;
         while guard.offset >= guard.current.len() {
             match guard.rx.blocking_recv() {
-                Some(chunk) => {
+                Some(Ok(chunk)) => {
                     guard.current = chunk;
                     guard.offset = 0;
                 }
+                Some(Err(msg)) => return Err(io::Error::other(msg)),
                 None => return Ok(0),
             }
         }

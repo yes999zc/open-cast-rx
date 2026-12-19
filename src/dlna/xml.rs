@@ -732,5 +732,12 @@ impl<'a> XmlCursor<'a> {
 fn parse_xml_element(raw: &str) -> Result<XmlNode, CastError> {
     let stripped = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let mut cursor = XmlCursor::new(stripped);
-    cursor.parse_element(0)
+    let root = cursor.parse_element(0)?;
+    cursor.skip_misc()?;
+    if !cursor.rest().is_empty() {
+        return Err(CastError::Protocol(
+            "unexpected trailing content after XML root element".to_owned(),
+        ));
+    }
+    Ok(root)
 }
