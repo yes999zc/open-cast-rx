@@ -4,8 +4,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
 use open_cast_rx::{
-    is_rfc3986_path_absolute, CastCancelToken, CastStateFeedback, HostLifecycleEvent,
-    MonotonicClock, StdMonotonicClock, StopReason, UrlGuard, UrlPolicy,
+    is_rfc3986_path_absolute, AudioStreamPacket, BoxFuture, CastCancelToken, CastClockAnchor,
+    CastError, CastProtocolKind, CastSink, CastStateFeedback, CastTimeSyncSample,
+    HostLifecycleEvent, MonotonicClock, StdMonotonicClock, StopReason, UrlGuard, UrlPolicy,
 };
 
 #[tokio::test]
@@ -160,9 +161,7 @@ fn url_guard_adversarial_ssrf_blocklist_and_positive_passthrough() {
         .is_ok());
     assert!(pub_or_lan.validate("https://example.com/stream").is_ok());
 
-    assert!(lan_only
-        .validate("ws://192.168.1.50:8927/sendspin")
-        .is_ok());
+    assert!(lan_only.validate("ws://192.168.1.50:8927/sendspin").is_ok());
     assert!(lan_only.validate("http://10.0.0.5:8095/api").is_ok());
     assert!(lan_only
         .validate("http://musicassistant.local:8095/info")
@@ -195,4 +194,68 @@ fn rfc3986_path_absolute_validation() {
     assert!(!is_rfc3986_path_absolute("/sendspin#frag"));
     assert!(!is_rfc3986_path_absolute("/bad space"));
     assert!(!is_rfc3986_path_absolute("/bad%2"));
+}
+
+struct MinimalNoOpSink;
+
+impl CastSink for MinimalNoOpSink {
+    fn on_stream_start<'a>(
+        &'a self,
+        _protocol: CastProtocolKind,
+        _stream_id: u64,
+        _sample_rate_hz: u32,
+        _channels: u8,
+        _initial_anchor: Option<CastClockAnchor>,
+    ) -> BoxFuture<'a, Result<(), CastError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn push_audio<'a>(
+        &'a self,
+        _packet: AudioStreamPacket,
+    ) -> BoxFuture<'a, Result<(), CastError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn on_stream_clear<'a>(
+        &'a self,
+        _stream_id: u64,
+        _from_local_us: Option<u64>,
+    ) -> BoxFuture<'a, Result<(), CastError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn on_stream_end<'a>(&'a self, _stream_id: u64) -> BoxFuture<'a, Result<(), CastError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn on_remote_volume<'a>(
+        &'a self,
+        volume_percent: Option<u8>,
+        muted: Option<bool>,
+    ) -> BoxFuture<'a, Result<(u8, bool), CastError>> {
+        Box::pin(async move { Ok((volume_percent.unwrap_or(50), muted.unwrap_or(false))) })
+    }
+}
+
+#[tokio::test]
+async fn cast_sink_session_and_time_sync_defaults_are_object_safe_and_backwards_compatible() {
+    let sink = MinimalNoOpSink;
+    let dyn_sink: &dyn CastSink = &sink;
+
+    let sample = CastTimeSyncSample {
+        offset_us: -12_345,
+        uncertainty_us: 245,
+        rtt_us: 980,
+        synced: true,
+    };
+    assert_eq!(sample, sample);
+
+    dyn_sink
+        .on_session_connected(CastProtocolKind::Sendspin, "Test Server")
+        .await;
+    dyn_sink.on_time_sync(sample).await;
+    dyn_sink
+        .on_session_disconnected(CastProtocolKind::Sendspin, "shutdown")
+        .await;
 }

@@ -36,6 +36,6 @@ pub use feedback::{
 };
 pub use sink::{
     AudioStreamPacket, BoxFuture, CastArtwork, CastClockAnchor, CastMetadata, CastProtocolKind,
-    CastSink,
+    CastSink, CastTimeSyncSample,
 };
 pub use url_guard::{is_rfc3986_path_absolute, UrlGuard, UrlPolicy};

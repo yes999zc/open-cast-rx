@@ -22,10 +22,12 @@ use crate::sendspin::roles::{
     ActiveAudioDecoder, ArtworkChannelConfig, ControllerState, PcmPacketizer, SendspinMetadata,
     ServerPlayerCommand, StreamStartPlayer, MAX_PLAYER_DELAY_MS,
 };
-use crate::sendspin::session::{send_client_time, send_encrypted_json, SessionState};
+use crate::sendspin::session::{
+    send_client_time, send_encrypted_json, send_goodbye_and_close, SessionState,
+};
 use crate::{
-    CastClockAnchor, CastError, CastProtocolKind, CastSink, HostLifecycleEvent, MonotonicClock,
-    PauseReason, StopReason,
+    CastClockAnchor, CastError, CastProtocolKind, CastSink, CastTimeSyncSample, HostLifecycleEvent,
+    MonotonicClock, PauseReason, StopReason,
 };
 
 #[derive(Debug, Deserialize)]
@@ -137,9 +139,7 @@ where
         } else {
             "unauthorized"
         };
-        let goodbye = JsonEnvelope::new("client/goodbye", &json!({ "reason": reason }))?;
-        let _ = send_encrypted_json(ws, noise, &goodbye).await;
-        let _ = ws.close(None).await;
+        send_goodbye_and_close(ws, noise, reason).await;
         return Err(CastError::Auth(format!(
             "rejected inadmissible server/activate ({reason})"
         )));
@@ -263,7 +263,17 @@ where
                         let completed = state.active_burst.take();
                         state.active_burst_deadline = None;
                         if let Some(b) = completed {
-                            let _ = state.time_filter.update_from_burst(&b);
+                            if let Some((_best, rtt_us)) =
+                                state.time_filter.update_from_burst_with_rtt(&b)
+                            {
+                                let sample = CastTimeSyncSample {
+                                    offset_us: state.time_filter.offset_us().round() as i64,
+                                    uncertainty_us: u64::from(state.time_filter.uncertainty_us()),
+                                    rtt_us,
+                                    synced: state.time_filter.is_ready(),
+                                };
+                                sink.on_time_sync(sample).await;
+                            }
                         }
                         if !state.initial_state_sent && state.time_filter.is_ready() {
                             let cs = state.build_client_state_envelope(
@@ -354,10 +364,7 @@ where
             "server/unpair" => {
                 if noise.matched_psk_category() == PskCategory::LongTerm {
                     let _ = store.remove_pairing_record(noise.peer_id());
-                    let goodbye =
-                        JsonEnvelope::new("client/goodbye", &json!({ "reason": "unpaired" }))?;
-                    let _ = send_encrypted_json(ws, noise, &goodbye).await;
-                    let _ = ws.close(None).await;
+                    send_goodbye_and_close(ws, noise, "unpaired").await;
                     return Err(CastError::Auth("server unpaired this client".to_owned()));
                 }
             }

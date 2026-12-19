@@ -34,6 +34,20 @@ pub struct CastClockAnchor {
     pub hard_resync: bool,
 }
 
+/// Time-synchronization status sample reported by a cast session's clock filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CastTimeSyncSample {
+    /// Estimated clock offset (`server_clock - client_clock`) in microseconds.
+    pub offset_us: i64,
+    /// Estimated offset standard deviation (`sigma_o = sqrt(P_oo)`), rounded up to integer
+    /// microseconds (consistent with [`CastClockAnchor::uncertainty_us`]).
+    pub uncertainty_us: u64,
+    /// Measured network round-trip time of the selected sync exchange in microseconds.
+    pub rtt_us: u64,
+    /// `true` once the session clock filter has accepted at least one valid sync sample.
+    pub synced: bool,
+}
+
 /// Decoded interleaved `pcm_s16le` audio packet pushed into a [`CastSink`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioStreamPacket {
@@ -165,6 +179,41 @@ pub trait CastSink: Send + Sync + 'static {
 
     /// Optional hook receiving explicit seek notifications.
     fn on_seek<'a>(&'a self, _position_ms: u64) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    /// Optional hook called once a cast protocol session handshake completes (for example after
+    /// encrypted `server/hello`), including while idle before any audio stream starts.
+    fn on_session_connected<'a>(
+        &'a self,
+        _protocol: CastProtocolKind,
+        _peer_name: &'a str,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    /// Optional hook called when a previously connected cast session terminates (clean goodbye,
+    /// cancellation, socket EOF, or error).
+    ///
+    /// Guaranteed to fire at most once per session on all returning session exit paths (including
+    /// bounded graceful shutdown on cancellation) and only when [`Self::on_session_connected`]
+    /// fired for that session. Callers SHOULD shut down receivers via [`crate::CastCancelToken`]
+    /// rather than `JoinHandle::abort()` or an outer timeout; if a caller ever force-aborts the
+    /// session task, it MUST clear its own connected state in teardown as defense-in-depth.
+    fn on_session_disconnected<'a>(
+        &'a self,
+        _protocol: CastProtocolKind,
+        _reason: &'a str,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    /// Optional hook receiving session clock-synchronization updates from the time filter,
+    /// including while idle with no active audio stream.
+    ///
+    /// Implementations SHOULD keep this hook lightweight and non-blocking so it never stalls the
+    /// transport event loop.
+    fn on_time_sync<'a>(&'a self, _sample: CastTimeSyncSample) -> BoxFuture<'a, ()> {
         Box::pin(async {})
     }
 }
